@@ -221,7 +221,8 @@ class PublicationBoundaryTests(unittest.TestCase):
             clean = release.cargo_environment(Path("sterile"))
             authenticated = release.cargo_environment(Path("sterile"), "narrow-registry-token")
         self.assertEqual(clean["PATH"], "system-tools")
-        self.assertEqual(clean["SystemRoot"], "windows")
+        root_key = "SYSTEMROOT" if os.name == "nt" else "SystemRoot"
+        self.assertEqual(clean[root_key], "windows")
         self.assertEqual(clean["CARGO_HOME"], str(Path("sterile/cargo-home")))
         for name in inherited.keys() - {"PATH", "SystemRoot", "USERPROFILE", "CARGO_HOME"}:
             self.assertNotIn(name, clean)

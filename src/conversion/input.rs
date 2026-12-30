@@ -88,6 +88,63 @@ fn send_key(vk: VIRTUAL_KEY, key_up: bool) -> bool {
     usize::try_from(sent).is_ok_and(|n| n != 0)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    Rejected,
+    Partial,
+    Complete,
+}
+
+fn delivery(sent: usize, total: usize) -> Delivery {
+    if sent == 0 {
+        Delivery::Rejected
+    } else if sent == total {
+        Delivery::Complete
+    } else {
+        Delivery::Partial
+    }
+}
+
+fn submit(
+    inputs: &[INPUT],
+    shift_index: Option<usize>,
+    target_is_current: impl FnOnce() -> bool,
+) -> bool {
+    use crate::platform::win::{intent, secure_input};
+    let Some(size) = input_struct_size_i32() else {
+        return false;
+    };
+    if !intent::is_current()
+        || secure_input::protect_current_context().blocks_text()
+        || !target_is_current()
+        || !intent::modifiers_released()
+        || !intent::is_current()
+    {
+        return false;
+    }
+    let sent = unsafe { SendInput(inputs, size) } as usize;
+    match delivery(sent, inputs.len()) {
+        Delivery::Rejected => {
+            intent::note("Input rejected");
+            false
+        }
+        Delivery::Complete => {
+            intent::submitted();
+            true
+        }
+        Delivery::Partial => {
+            if shift_index.is_some_and(|index| sent > index) {
+                let _ = send_key(VK_SHIFT_KEY, true);
+            }
+            // Revoke the snapshot so its restore guard cannot publish old text.
+            crate::input::ring_buffer::clear_secure_input_data();
+            intent::note("Partial input");
+            tracing::warn!("partial replacement, journal discarded");
+            false
+        }
+    }
+}
+
 /// Submit replacement as a single ordered input batch after a final target check.
 /// Windows does not interleave other keyboard/mouse input with this batch.
 pub fn replace_selection_unicode(text: &str, target_is_current: impl FnOnce() -> bool) -> bool {
@@ -110,19 +167,7 @@ pub fn replace_selection_unicode(text: &str, target_is_current: impl FnOnce() ->
         ]);
     }
     inputs.push(key_event(VK_SHIFT_KEY, true));
-    let Some(size) = input_struct_size_i32() else {
-        return false;
-    };
-    if !target_is_current()
-        || crate::platform::win::secure_input::protect_current_context().is_secure()
-    {
-        return false;
-    }
-    let sent = unsafe { SendInput(&inputs, size) } as usize;
-    if sent > shift_index && sent < inputs.len() {
-        let _ = send_key(VK_SHIFT_KEY, true);
-    }
-    sent == inputs.len()
+    submit(&inputs, Some(shift_index), target_is_current)
 }
 
 /// Replace the journal's suffix in one input batch. Physical input cannot be
@@ -162,20 +207,23 @@ pub fn replace_before_caret(
         inputs.extend(unicode_events(converted));
         inputs.extend(unicode_events(suffix_text));
     }
-    let Some(size) = input_struct_size_i32() else {
-        return false;
-    };
-    if !target_is_current()
-        || crate::platform::win::secure_input::protect_current_context().is_secure()
-    {
-        return false;
-    }
-    let sent = unsafe { SendInput(&inputs, size) } as usize;
-    sent == inputs.len()
+    submit(&inputs, None, target_is_current)
 }
 
 #[cfg(test)]
 mod selection_tests {
+    #[test]
+    fn every_short_batch_is_distinct_from_rejection_and_success() {
+        use super::{Delivery, delivery};
+        for size in [2, 16, 4096] {
+            assert_eq!(delivery(0, size), Delivery::Rejected);
+            for sent in 1..size {
+                assert_eq!(delivery(sent, size), Delivery::Partial);
+            }
+            assert_eq!(delivery(size, size), Delivery::Complete);
+        }
+    }
+
     #[test]
     fn changed_target_cancels_before_native_input() {
         assert!(!super::replace_selection_unicode("привет", || false));

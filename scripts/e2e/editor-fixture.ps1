@@ -22,24 +22,13 @@ public sealed class ProbeTrap : NativeWindow {
     private int mode;
     private readonly IntPtr other;
     private readonly string signal;
-    private readonly Timer timer = new Timer();
     [DllImport("user32.dll", EntryPoint="SendMessageW")] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr window);
     public ProbeTrap(IntPtr editor, IntPtr otherEditor, string signalPath) {
         AssignHandle(editor); other = otherEditor; signal = signalPath;
-        timer.Interval = 40;
-        timer.Tick += delegate {
-            timer.Stop();
-            int triggeredMode = mode;
-            mode = 0;
-            if (triggeredMode == 1) SendMessage(Handle, 0xB1, IntPtr.Zero, new IntPtr(3));
-            if (triggeredMode == 2) SetFocus(other);
-            System.IO.File.WriteAllText(signal, "changed-" + triggeredMode);
-        };
     }
     protected override void WndProc(ref Message message) {
         if (message.Msg == 0x8011) {
-            timer.Stop();
             mode = message.WParam.ToInt32();
             if (mode == 3) {
                 System.IO.File.WriteAllText(signal, "blocked");
@@ -51,8 +40,14 @@ public sealed class ProbeTrap : NativeWindow {
             return;
         }
         base.WndProc(ref message);
-        // Arm after test setup; the application's first selection read starts the race.
-        if (message.Msg == 0xD && (mode == 1 || mode == 2) && !timer.Enabled) timer.Start();
+        // Change the field after the returned text was copied, before validation.
+        if (message.Msg == 0xD && (mode == 1 || mode == 2)) {
+            int triggeredMode = mode;
+            mode = 0;
+            if (triggeredMode == 1) SendMessage(Handle, 0xB1, IntPtr.Zero, new IntPtr(3));
+            if (triggeredMode == 2) SetFocus(other);
+            System.IO.File.WriteAllText(signal, "changed-" + triggeredMode);
+        }
     }
 }
 '@

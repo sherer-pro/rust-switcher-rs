@@ -46,13 +46,13 @@ It is intended as onboarding documentation and as a reference for expected runti
   - Per-user Registry Run autostart entry
   - Notifications (tray balloon, MessageBox fallback)
 - Persistence:
-  - Config stored under %APPDATA%\RustSwitcher\config.json via confy
+  - Config stored under %APPDATA%\RustSwitcher\config.json as TOML
 
 ## Configuration
 
 Config fields (see src/config.rs):
 
-- delay_ms: u32 (legacy config field; runtime uses the fixed 100 ms replacement delay)
+- delay_ms: u32 (legacy configuration field, ignored at runtime)
 - start_minimized: bool
 - theme_dark: bool
 - autoconvert_feature_enabled: bool (defaults to true; enables automatic conversion and its pause hotkey)
@@ -65,6 +65,7 @@ Hotkeys (legacy single chord, optional):
 
 Hotkey sequences (preferred, optional):
 - hotkey_convert_last_word_sequence
+- hotkey_convert_last_sequence_sequence
 - hotkey_pause_sequence
 - hotkey_convert_selection_sequence
 - hotkey_switch_layout_sequence
@@ -81,15 +82,25 @@ Default bindings (current defaults in code):
 - Autoconvert toggle: double tap Right Ctrl within 1000 ms
 - When a double-tap sequence is also a prefix of an enabled triple-tap sequence,
   the double-tap action is deferred for at most 325 ms after the second tap.
+  Turning off Smarter hotkeys preserves the assignments and removes their wait.
+  Overlapping modifier sides and identical gestures with different time limits
+  count as conflicts. Shared actions require identical bindings.
 - Switch keyboard layout: CapsLock
 
 ## Actions and behavior
+
+Sequence commands carry the original focus, journal revision and start time.
+External conversions run on one background thread with a bounded queue.
+The command expires after 800 ms. Held modifiers can delay processing for up
+to 150 ms. New edits, clicks, settings changes and session locking revoke
+outstanding text commands. A rejected or partial input batch is never retried.
+The historical delay setting does not add a sleep to these steps.
 
 ### Convert last word
 
 Behavior:
 - Converts the last token captured by the input journal.
-- Sleeps for the fixed 100 ms replacement delay before replacement.
+- After a missing key, resume only at a known physical word boundary.
 - Replaces only the final run, preserving trailing suffix text.
 
 ### Convert selection
@@ -98,12 +109,11 @@ Algorithm (src/domain/text/convert.rs and selection probes):
 - Probe selection text from the focused control using UI Automation and/or Win32 (Edit/RichEdit) APIs.
   - No synthetic input is sent.
   - Clipboard is not touched.
-- Sleep for the fixed 100 ms replacement delay before conversion and replacement.
 - Convert the probed text via mapping.
 - Replace selection by:
   - Send Delete to remove the selection
   - Inject Unicode text via SendInput
-  - Attempt to reselect the inserted text within a retry budget
+  - Include reselection in the same input batch
 
 This intentionally avoids paste via Ctrl+V to reduce interference with application specific paste behavior.
 
@@ -111,13 +121,14 @@ This intentionally avoids paste via Ctrl+V to reduce interference with applicati
 
 Algorithm (src/domain/text/last_word.rs):
 - Uses the input journal tokenization to determine the last sequence.
-- Sleep for the fixed 100 ms replacement delay before conversion and replacement.
 - Applies an input based replacement strategy (backspace and Unicode injection via SendInput).
 - Clipboard is not used as the primary mechanism.
 
 ### Switch keyboard layout
 
-Switches keyboard layout (Windows) for the current thread using the platform API.
+Request a language change on the focused control. For external windows,
+check the layout of its input thread for up to 50 ms. An unconfirmed change
+does not trigger another text replacement.
 
 `Switch keyboard layout` may use the same sequence as `Convert last word` and
 `Convert selection`. For a shared sequence, Rust Switcher handles the actions
@@ -127,8 +138,7 @@ layout switch when there is no text to convert.
 ### Autoconvert
 
 - The low level keyboard hook maintains a ring buffer of recent tokens.
-- When a trigger delimiter is typed, the hook posts a window message (WM_APP_AUTOCONVERT).
-- The UI thread handles WM_APP_AUTOCONVERT and calls autoconvert_last_word only when Autoconvert enabled is true.
+- When enabled, a typed delimiter queues an AutoConvert command for the same field.
 - A guard prevents double conversion of the same token.
 
 ### Autoconvert toggle

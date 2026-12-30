@@ -18,11 +18,22 @@ pub(crate) fn update_mods_down_press(vk: u32) {
 }
 
 pub(crate) fn update_mods_down_release(vk: u32) {
-    if let Some(bit) = mod_bit_for_vk(vk) {
+    let Some(bit) = mod_bit_for_vk(vk) else {
+        return;
+    };
+    let Some(side) = mod_vk_bit_for_vk(vk) else {
+        return;
+    };
+    let remaining = MODVKS_DOWN.fetch_and(!side, Ordering::Relaxed) & !side;
+    let pair = match vk {
+        0xA0 | 0xA1 => config::MODVK_LSHIFT | config::MODVK_RSHIFT,
+        0xA2 | 0xA3 => config::MODVK_LCTRL | config::MODVK_RCTRL,
+        0xA4 | 0xA5 => config::MODVK_LALT | config::MODVK_RALT,
+        0x5B | 0x5C => config::MODVK_LWIN | config::MODVK_RWIN,
+        _ => return,
+    };
+    if remaining & pair == 0 {
         MODS_DOWN.fetch_and(!bit, Ordering::Relaxed);
-    }
-    if let Some(bit) = mod_vk_bit_for_vk(vk) {
-        MODVKS_DOWN.fetch_and(!bit, Ordering::Relaxed);
     }
 }
 

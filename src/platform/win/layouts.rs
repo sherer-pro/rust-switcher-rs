@@ -9,8 +9,10 @@
 use std::sync::MutexGuard;
 use std::{collections::HashMap, sync::OnceLock, time::Duration};
 
+#[cfg(test)]
+use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetForegroundWindow};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{LPARAM, WPARAM},
     Globalization::LCIDToLocaleName,
     UI::{
         Input::{
@@ -21,14 +23,12 @@ use windows::Win32::{
                 VK_LSHIFT, VK_MENU, VK_RMENU, VK_SHIFT, VK_SPACE, VkKeyScanExW,
             },
         },
-        WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, IsWindow, PostMessageW,
-            WM_INPUTLANGCHANGEREQUEST,
-        },
+        WindowsAndMessaging::{PostMessageW, WM_INPUTLANGCHANGEREQUEST},
     },
 };
 
 use crate::{
+    domain::text::selection_probe::FocusTarget,
     layout_tables::{Composition, KeyboardTables, Translation as Decoded},
     utils::bounded_worker::BoundedWorker,
 };
@@ -97,15 +97,8 @@ pub(crate) fn installed_layouts() -> Vec<LayoutId> {
 }
 
 pub(crate) fn foreground_layout() -> Option<LayoutId> {
-    let foreground = unsafe { GetForegroundWindow() };
-    if foreground.0.is_null() {
-        return None;
-    }
-    let thread_id = unsafe { GetWindowThreadProcessId(foreground, None) };
-    if thread_id == 0 {
-        return None;
-    }
-    let hkl = unsafe { GetKeyboardLayout(thread_id) };
+    let target = FocusTarget::capture()?;
+    let hkl = unsafe { GetKeyboardLayout(target.thread_id()) };
     if hkl.0.is_null() || is_legacy_ime(hkl) {
         return None;
     }
@@ -160,26 +153,57 @@ pub(crate) fn convert_text(text: &str, source: LayoutId, target: LayoutId) -> Op
     )?
 }
 
-/// Activate the exact result layout only while the captured window is current.
-pub(crate) fn activate_layout_for_window(target: LayoutId, foreground: HWND) -> Result<(), String> {
-    if foreground.0.is_null()
-        || !unsafe { IsWindow(Some(foreground)) }.as_bool()
-        || unsafe { GetForegroundWindow() } != foreground
+/// Post only to the captured input control. DefWindowProc propagates accepted
+/// changes to children, and the thread owning input can differ from the frame.
+pub(crate) fn activate_layout_for_window(
+    target: LayoutId,
+    focus: FocusTarget,
+) -> windows::core::Result<()> {
+    super::intent::note("Layout request failed");
+    if !installed_layouts().contains(&target) || !focus.is_current() || !super::intent::is_current()
     {
-        return Err("The foreground window changed before switching layouts".to_owned());
-    }
-    if !installed_layouts().contains(&target) {
-        return Err("The requested keyboard layout is no longer available".to_owned());
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(0x8007_04C7_u32.cast_signed()),
+            "Input target or layout changed",
+        ));
     }
     unsafe {
         PostMessageW(
-            Some(foreground),
+            Some(focus.focus_hwnd()),
             WM_INPUTLANGCHANGEREQUEST,
             WPARAM(0),
             LPARAM(target.0 as isize),
-        )
+        )?;
     }
-    .map_err(|error| error.to_string())
+    super::intent::note("Layout requested");
+    CONFIRMATION.set(Some((focus, target)));
+    Ok(())
+}
+
+thread_local! {
+    static CONFIRMATION: std::cell::Cell<Option<(FocusTarget, LayoutId)>> = const { std::cell::Cell::new(None) };
+}
+
+// Called only after publishing the journal. Never hold up the hook, resend
+// replacement text, or treat a successful PostMessage as confirmation.
+pub(super) fn confirm_layout() {
+    let Some((focus, target)) = CONFIRMATION.take() else {
+        return;
+    };
+    if focus.is_own_native_edit() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    while focus.is_current() && start.elapsed() < Duration::from_millis(50) {
+        if unsafe { GetKeyboardLayout(focus.thread_id()) } == target.hkl() {
+            super::intent::note("Layout confirmed");
+            tracing::trace!("layout confirmed");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    super::intent::note("Layout not confirmed");
+    tracing::warn!("layout not confirmed");
 }
 
 struct ConversionRequest {

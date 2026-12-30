@@ -4,7 +4,6 @@ use windows::Win32::{
 };
 
 pub const WM_APP_ERROR: u32 = WM_APP + 101;
-pub const WM_APP_AUTOCONVERT: u32 = WM_APP + 102;
 
 use crate::app::{AppState, UiError};
 

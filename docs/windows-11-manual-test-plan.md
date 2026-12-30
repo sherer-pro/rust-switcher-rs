@@ -97,8 +97,19 @@ For each field:
 9. Confirm Switch Layout and the AutoConvert toggle still work in the secure field without
    converting text.
 
-Record any custom control for which secure-field detection is unavailable. An inaccessible custom
-password control is a known fail-open boundary and must not be marked as protected.
+For a control with unknown protection status, verify ordinary typing still
+works, the tray reports the refusal and no text is captured or replaced.
+Repeat in two browser fields sharing a window. Check for lost first letters
+and ensure a delayed conversion cannot affect the second field.
+
+## Command latency and cancellation
+
+Measure from the final key release to visible text and language changes
+separately. Compare double Shift and Alt with Smarter hotkeys off and on.
+Check continued typing, a click during conversion, held modifiers, a slow
+editor and session lock. A cancelled request must never run later.
+Check the next letter as well as the tray status. An accepted input batch
+alone does not prove that the editor applied it.
 
 ## Clipboard
 

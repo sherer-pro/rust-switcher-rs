@@ -8,6 +8,7 @@
 mod autostart;
 mod commands;
 pub(crate) mod hotkey_format;
+pub(crate) mod intent;
 pub(crate) mod keyboard;
 pub(crate) mod layouts;
 pub(crate) mod menu_theme;
@@ -26,7 +27,13 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{DeleteObject, HFONT, HGDIOBJ, UpdateWindow},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
+        },
         UI::{
             Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
@@ -36,8 +43,9 @@ use windows::{
                 SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, WM_APP, WM_CLOSE,
                 WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC,
                 WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_PAINT,
-                WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WS_MAXIMIZEBOX,
-                WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+                WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+                WM_WTSSESSION_CHANGE, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+                WTS_SESSION_LOCK,
             },
         },
     },
@@ -74,8 +82,10 @@ use crate::{
     utils::helpers,
 };
 
+const JOURNAL_EXPIRY_TIMER: usize = 0x5302;
 const WM_APP_APPLY_THEME: u32 = WM_APP + 1;
 const WM_APP_RUN_RUNTIME_COMMAND: u32 = WM_APP + 2;
+const WM_APP_COMMAND_RESULT: u32 = WM_APP + 4;
 const PLAYGROUND_HIDE_TIMER_ID: usize = 0x5300;
 const PLAYGROUND_VISIBLE_MS: u32 = 5 * 60 * 1000;
 
@@ -181,10 +191,8 @@ fn refresh_tray_tooltip(hwnd: HWND, state: &AppState) {
     } else {
         "disabled".to_string()
     };
-    let tooltip = format!(
-        "AutoConvert: {status}\r\nToggle hotkey: {}\r\nClick: show/hide",
-        hotkey
-    );
+    let last = intent::tooltip().unwrap_or_else(|| "Click to show or hide".into());
+    let tooltip = format!("AutoConvert {status} ({hotkey})\r\n{last}");
 
     if let Err(e) = crate::platform::win::tray::set_tooltip(hwnd, &tooltip) {
         tracing::warn!(error = ?e, "tray set_tooltip failed");
@@ -226,7 +234,9 @@ fn apply_config_to_ui(
     state: &mut AppState,
     cfg: &config::Config,
 ) -> windows::core::Result<()> {
-    refresh_autostart_checkbox(state)?;
+    if let Err(error) = refresh_autostart_checkbox(state) {
+        ui::error_notifier::push(hwnd, state, T_UI, "Failed to read autostart state", &error);
+    }
     helpers::set_checkbox(state.checkboxes.start_minimized, cfg.start_minimized);
     helpers::set_checkbox(state.checkboxes.theme_dark, cfg.theme_dark);
     helpers::set_checkbox(
@@ -348,19 +358,13 @@ fn apply_config_runtime(
     state: &mut AppState,
     cfg: &config::Config,
 ) -> windows::core::Result<()> {
+    crate::input::ring_buffer::advance_revision();
+    keyboard::sequence::clear_deferred_sequence(hwnd, state);
+    state.pending_runtime_commands.clear();
     state.active_hotkey_sequences = crate::app::HotkeySequenceValues::from_config(cfg);
     state.active_pause_hotkey = cfg.hotkey_pause;
     state.active_pause_hotkey_sequence = cfg.hotkey_pause_sequence;
-    let cancelled_deferred_pause =
-        state.set_autoconvert_feature_enabled(cfg.autoconvert_feature_enabled);
-    if cancelled_deferred_pause {
-        unsafe {
-            let _ = KillTimer(
-                Some(hwnd),
-                crate::platform::win::keyboard::sequence::DEFERRED_SEQUENCE_TIMER_ID,
-            );
-        }
-    }
+    state.set_autoconvert_feature_enabled(cfg.autoconvert_feature_enabled);
 
     state.runtime_chord_capture = crate::app::RuntimeChordCapture::default();
     state.hotkey_sequence_progress = crate::app::HotkeySequenceProgress::default();
@@ -368,14 +372,6 @@ fn apply_config_runtime(
     state.active_switch_layout_sequence = cfg.hotkey_switch_layout_sequence;
     state.switch_layout_waiting_second = false;
     state.switch_layout_first_tick_ms = 0;
-
-    ui::error_notifier::report_unit(
-        hwnd,
-        state,
-        T_CONFIG,
-        "Failed to register hotkeys",
-        crate::input::hotkeys::register_from_config(hwnd, cfg),
-    );
 
     // ВАЖНО: зафиксировать тему в state до любых WM_CTLCOLOR*.
     // А само применение Visual Styles для чекбоксов делать отложенно на старте.
@@ -412,6 +408,7 @@ pub(crate) fn set_autoconvert_feature_enabled_from_ui(
     state: &mut AppState,
     enabled: bool,
 ) {
+    crate::input::ring_buffer::advance_revision();
     let cancelled_deferred_pause = state.set_autoconvert_feature_enabled(enabled);
     if cancelled_deferred_pause {
         unsafe {
@@ -423,6 +420,9 @@ pub(crate) fn set_autoconvert_feature_enabled_from_ui(
     }
 
     let hotkey = enabled.then_some(state.active_pause_hotkey).flatten();
+    if let Some(registered) = &mut state.registered_hotkeys {
+        registered.autoconvert_feature_enabled = enabled;
+    }
     ui::error_notifier::report_unit(
         hwnd,
         state,
@@ -449,7 +449,7 @@ fn init_font_and_visuals(hwnd: HWND, state: &mut AppState) {
     }
 }
 
-macro_rules! startup_or_return0 {
+macro_rules! startup_or_fail {
     ($hwnd:expr, $state:expr, $text:expr, $expr:expr) => {{
         match $expr {
             Ok(v) => v,
@@ -462,7 +462,7 @@ macro_rules! startup_or_return0 {
                 unsafe {
                     SetWindowLongPtrW($hwnd, GWLP_USERDATA, 0);
                 }
-                return LRESULT(0);
+                return LRESULT(-1);
             }
         }
     }};
@@ -528,41 +528,57 @@ fn on_create(hwnd: HWND) -> LRESULT {
     }
 
     #[rustfmt::skip]
-    startup_or_return0!(hwnd, &mut state, "Failed to create UI controls", ui::create_controls(hwnd, &mut state));
+    startup_or_fail!(hwnd, &mut state, "Failed to create UI controls", ui::create_controls(hwnd, &mut state));
     let cfg = load_config_or_default(hwnd, state.as_mut());
 
-    startup_or_return0!(
-        hwnd,
-        &mut state,
-        "Failed to migrate autostart setting",
-        autostart::migrate_legacy_shortcut()
-    );
+    if let Err(error) = autostart::migrate_legacy_shortcut() {
+        ui::error_notifier::push(
+            hwnd,
+            &mut state,
+            T_UI,
+            "Failed to migrate autostart setting",
+            &error,
+        );
+    }
 
     state.hotkey_values = crate::app::HotkeyValues::from_config(&cfg);
     state.active_hotkey_sequences = crate::app::HotkeySequenceValues::from_config(&cfg);
 
-    startup_or_return0!(
+    startup_or_fail!(
         hwnd,
         &mut state,
         "Failed to apply config to UI",
         apply_config_to_ui(hwnd, state.as_mut(), &cfg)
     );
-    startup_or_return0!(
-        hwnd,
-        &mut state,
-        "Failed to read autostart state",
-        refresh_autostart_checkbox(state.as_mut())
-    );
-    startup_or_return0!(
+    if let Err(error) = update_registrations(hwnd, &mut state, &cfg, false) {
+        error.notify(hwnd, &mut state);
+    }
+    startup_or_fail!(
         hwnd,
         &mut state,
         "Failed to apply config at runtime",
         apply_config_runtime(hwnd, state.as_mut(), &cfg)
     );
 
-    keyboard::install(hwnd, state.as_mut());
-    mouse::install();
+    startup_or_fail!(
+        hwnd,
+        &mut state,
+        "Failed to install mouse hook",
+        mouse::install()
+    );
+    startup_or_fail!(
+        hwnd,
+        &mut state,
+        "Failed to install keyboard hook",
+        keyboard::install(hwnd)
+    );
 
+    if unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_err() {
+        tracing::warn!("session lock notifications unavailable");
+    }
+    if unsafe { SetTimer(Some(hwnd), JOURNAL_EXPIRY_TIMER, 15_000, None) } == 0 {
+        tracing::warn!("journal expiration timer unavailable");
+    }
     init_font_and_visuals(hwnd, &mut state);
     init_e2e_playground(hwnd, state.as_ref());
 
@@ -693,7 +709,17 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             LRESULT(0)
         }
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_LOCK as usize => {
+            crate::input::ring_buffer::clear_secure_input_data();
+            with_state_mut_do(hwnd, |state| {
+                keyboard::sequence::clear_deferred_sequence(hwnd, state);
+                state.pending_runtime_commands.clear();
+            });
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
+            crate::input::ring_buffer::clear_secure_input_data();
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -711,20 +737,10 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
 
-        crate::platform::ui::error_notifier::WM_APP_AUTOCONVERT => {
-            if crate::input::ring_buffer::last_token_autoconverted() {
-                return LRESULT(0);
-            }
-
-            with_state_mut_do(hwnd, |state| {
-                if state.autoconvert_feature_enabled && state.autoconvert_enabled {
-                    enqueue_runtime_command(hwnd, state, RuntimeCommand::AutoconvertLastWord);
-                }
-            });
-
+        WM_APP_COMMAND_RESULT => {
+            with_state_mut_do(hwnd, |state| refresh_tray_tooltip(hwnd, state));
             LRESULT(0)
         }
-
         WM_APP_RUN_RUNTIME_COMMAND => {
             with_state_mut_do(hwnd, |state| {
                 process_next_runtime_command(hwnd, state);
@@ -743,7 +759,7 @@ fn io_to_win(e: std::io::Error) -> windows::core::Error {
     Error::new(HRESULT(0x8000_4005_u32 as i32), e.to_string())
 }
 
-/// Error returned by `build_and_save_config_from_ui`.
+/// Error while applying registration or persisting settings.
 ///
 /// This type carries two payloads:
 /// - `user_text`: a short message intended to be shown to the user
@@ -769,26 +785,54 @@ impl ApplyConfigError {
     }
 }
 
-fn build_and_save_config_from_ui(
+/// Never persist a binding that Windows rejected. If either registration or
+/// persistence fails, restore the previous registration before returning.
+fn update_registrations(
+    hwnd: HWND,
     state: &mut AppState,
-) -> std::result::Result<config::Config, ApplyConfigError> {
-    // Apply must not depend on reading existing config file.
-    // Build a fresh config from UI and overwrite on disk.
-    let cfg = read_ui_to_config(state, config::Config::default());
-
-    config::save(&cfg).map_err(|e| {
-        let user_text = match e.kind() {
-            std::io::ErrorKind::InvalidInput => e.to_string(),
-            _ => "Failed to save config".to_string(),
+    cfg: &config::Config,
+    persist: bool,
+) -> std::result::Result<(), ApplyConfigError> {
+    use crate::input::hotkeys::{register_from_config, unregister_all};
+    cfg.validate_hotkey_sequences()
+        .map_err(|message| ApplyConfigError {
+            user_text: message.clone(),
+            source: io_to_win(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                message,
+            )),
+        })?;
+    let result = register_from_config(hwnd, cfg)
+        .map_err(|source| ApplyConfigError {
+            user_text: "Failed to register hotkeys".into(),
+            source,
+        })
+        .and_then(|()| {
+            if !persist {
+                return Ok(());
+            }
+            config::save(cfg).map_err(|error| ApplyConfigError {
+                user_text: "Failed to save config".into(),
+                source: io_to_win(error),
+            })
+        });
+    if let Err(error) = result {
+        let restore = match &state.registered_hotkeys {
+            Some(previous) => register_from_config(hwnd, previous),
+            None => unregister_all(hwnd),
         };
-
-        ApplyConfigError {
-            user_text,
-            source: io_to_win(e),
+        if let Err(source) = restore {
+            let _ = unregister_all(hwnd);
+            state.registered_hotkeys = None;
+            return Err(ApplyConfigError {
+                user_text: "Could not restore previous hotkeys".into(),
+                source,
+            });
         }
-    })?;
-
-    Ok(cfg)
+        return Err(error);
+    }
+    state.registered_hotkeys = Some(cfg.clone());
+    Ok(())
 }
 
 /// Applies configuration changes requested by the UI.
@@ -801,13 +845,11 @@ fn build_and_save_config_from_ui(
 ///
 /// All user notifications are emitted here. Lower level helpers return `Result` only.
 fn handle_apply(hwnd: HWND, state: &mut AppState) {
-    let cfg = match build_and_save_config_from_ui(state) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            e.notify(hwnd, state);
-            return;
-        }
-    };
+    let cfg = read_ui_to_config(state, config::Config::default());
+    if let Err(error) = update_registrations(hwnd, state, &cfg, true) {
+        error.notify(hwnd, state);
+        return;
+    }
 
     let apply_runtime = apply_config_runtime(hwnd, state, &cfg);
     ui::error_notifier::report_unit(
@@ -829,7 +871,11 @@ fn handle_apply(hwnd: HWND, state: &mut AppState) {
 }
 
 fn handle_cancel(hwnd: HWND, state: &mut AppState) {
-    let cfg = config::load().unwrap_or_default();
+    let cfg = load_config_or_default(hwnd, state);
+    if let Err(error) = update_registrations(hwnd, state, &cfg, false) {
+        error.notify(hwnd, state);
+        return;
+    }
 
     let apply_runtime = apply_config_runtime(hwnd, state, &cfg);
     ui::error_notifier::report_unit(
@@ -913,8 +959,8 @@ unsafe fn on_ncdestroy(hwnd: HWND) -> LRESULT {
         state.dark_brush_edit_bg = Default::default();
     }
 
-    drop(unsafe { Box::from_raw(p) });
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+    drop(unsafe { Box::from_raw(p) });
     LRESULT(0)
 }
 
@@ -950,92 +996,120 @@ fn layout_hotkey_shares_sequence_with(
     layout.is_some() && layout == sequence
 }
 
-fn handle_convert_last_word_hotkey(state: &mut AppState) {
-    if last_word_hotkey_should_try_selection_first(state)
-        && crate::domain::text::convert::convert_selection_if_any(state)
-    {
+fn execute_conversion(job: &intent::Job) {
+    let command = job.queued.command;
+    let layout = RuntimeCommand::Hotkey(HotkeyAction::SwitchLayout);
+    if command == layout && !job.try_word && !job.try_selection {
+        let _ = switch_keyboard_layout();
+        return;
+    }
+    let secure_status = secure_input::detect_current();
+    if !intent::is_current() {
+        return;
+    }
+    if secure_status.blocks_text() {
+        if !secure_input::blocks_command(secure_status, command) && command == layout {
+            let _ = switch_keyboard_layout();
+        }
+        if command != layout {
+            intent::note(
+                if secure_status == secure_input::SecureInputStatus::Secure {
+                    "Protected field"
+                } else {
+                    "Unknown field"
+                },
+            );
+        }
+        crate::input::ring_buffer::clear_secure_input_data();
+        tracing::trace!(status = ?secure_status, command = secure_input::command_kind(command), "text blocked");
         return;
     }
 
-    crate::conversion::convert_last_word(state);
-}
-
-fn handle_smart_convert_last_word_hotkey(state: &mut AppState) {
-    if smart_last_word_hotkey_should_try_selection_first(state)
-        && crate::domain::text::convert::smart_convert_selection_if_any(state)
-    {
-        return;
-    }
-
-    crate::conversion::smart_convert_last_word(state);
-}
-
-fn handle_switch_layout_hotkey(state: &mut AppState) {
-    if layout_hotkey_shares_sequence_with(state, state.active_hotkey_sequences.selection)
-        && crate::domain::text::convert::convert_selection_if_any(state)
-    {
-        return;
-    }
-
-    if layout_hotkey_shares_sequence_with(state, state.active_hotkey_sequences.last_word)
-        && crate::conversion::convert_last_word_if_any(state)
-    {
-        return;
-    }
-
-    let _ = switch_keyboard_layout();
-}
-
-fn execute_runtime_command(hwnd: HWND, state: &mut AppState, command: RuntimeCommand) {
-    let secure_status = secure_input::protect_current_context();
-    if secure_input::blocks_command(secure_status, command) {
-        tracing::trace!(
-            password_field_detected = true,
-            journal_cleared = true,
-            command = secure_input::command_kind(command),
-            "text conversion blocked in secure input context"
-        );
-        return;
+    if job.try_selection {
+        let handled = if command == RuntimeCommand::Hotkey(HotkeyAction::SmartConvertLastWord) {
+            crate::domain::text::convert::smart_convert_selection_if_any()
+        } else {
+            crate::domain::text::convert::convert_selection_if_any()
+        };
+        if handled || !intent::is_current() {
+            return;
+        }
     }
 
     match command {
-        RuntimeCommand::AutoconvertLastWord => {
-            if state.autoconvert_feature_enabled && state.autoconvert_enabled {
-                autoconvert_last_word(state);
-            }
-        }
+        RuntimeCommand::AutoconvertLastWord => autoconvert_last_word(),
         RuntimeCommand::Hotkey(action) => match action {
-            HotkeyAction::PauseToggle => {
-                if !state.autoconvert_feature_enabled {
-                    return;
-                }
-                tracing::warn!(msg = "autoconvert_toggle", source = "hotkey_pause_toggle");
-                handle_pause_toggle(hwnd, state);
-            }
-            HotkeyAction::ConvertLastWord => handle_convert_last_word_hotkey(state),
-            HotkeyAction::ConvertLastSequence => crate::conversion::convert_last_sequence(state),
-            HotkeyAction::ConvertSelection => crate::conversion::convert_selection(state),
-            HotkeyAction::SmartConvertLastWord => handle_smart_convert_last_word_hotkey(state),
+            HotkeyAction::PauseToggle => {}
+            HotkeyAction::ConvertLastWord => crate::conversion::convert_last_word(),
+            HotkeyAction::ConvertLastSequence => crate::conversion::convert_last_sequence(),
+            HotkeyAction::ConvertSelection => crate::conversion::convert_selection(),
+            HotkeyAction::SmartConvertLastWord => crate::conversion::smart_convert_last_word(),
             HotkeyAction::SmartConvertLastSequence => {
-                crate::conversion::smart_convert_last_sequence(state);
+                crate::conversion::smart_convert_last_sequence()
             }
-            HotkeyAction::SmartConvertSelection => {
-                crate::conversion::smart_convert_selection(state)
+            HotkeyAction::SmartConvertSelection => crate::conversion::smart_convert_selection(),
+            HotkeyAction::SwitchLayout => {
+                if !job.try_word || !crate::conversion::convert_last_word_if_any() {
+                    let _ = switch_keyboard_layout();
+                }
             }
-            HotkeyAction::SwitchLayout => handle_switch_layout_hotkey(state),
         },
     }
 }
 
-fn enqueue_runtime_command(hwnd: HWND, state: &mut AppState, command: RuntimeCommand) {
-    state.pending_runtime_commands.push_back(command);
+fn execute_runtime_command(hwnd: HWND, state: &mut AppState, queued: intent::QueuedCommand) {
+    let try_selection = match queued.command {
+        RuntimeCommand::Hotkey(HotkeyAction::PauseToggle) => {
+            if state.autoconvert_feature_enabled {
+                handle_pause_toggle(hwnd, state);
+            }
+            return;
+        }
+        RuntimeCommand::AutoconvertLastWord => {
+            if !state.autoconvert_feature_enabled || !state.autoconvert_enabled {
+                return;
+            }
+            false
+        }
+        RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord) => {
+            last_word_hotkey_should_try_selection_first(state)
+        }
+        RuntimeCommand::Hotkey(HotkeyAction::SmartConvertLastWord) => {
+            smart_last_word_hotkey_should_try_selection_first(state)
+        }
+        RuntimeCommand::Hotkey(HotkeyAction::SwitchLayout) => {
+            layout_hotkey_shares_sequence_with(state, state.active_hotkey_sequences.selection)
+        }
+        _ => false,
+    };
+    let try_word = queued.command == RuntimeCommand::Hotkey(HotkeyAction::SwitchLayout)
+        && layout_hotkey_shares_sequence_with(state, state.active_hotkey_sequences.last_word);
+    intent::dispatch(intent::Job {
+        queued,
+        try_selection,
+        try_word,
+    });
+}
 
-    if state.runtime_command_running || state.pending_runtime_commands.len() != 1 {
-        return;
+fn queue_command(hwnd: HWND, state: &mut AppState, queued: intent::QueuedCommand) -> Result<()> {
+    if state.pending_runtime_commands.len() >= intent::QUEUE_LIMIT {
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(0x8007_00AA_u32.cast_signed()),
+            "Command queue full",
+        ));
     }
+    if !state.runtime_command_running && state.pending_runtime_commands.is_empty() {
+        unsafe {
+            PostMessageW(Some(hwnd), WM_APP_RUN_RUNTIME_COMMAND, WPARAM(0), LPARAM(0))?;
+        }
+    }
+    state.pending_runtime_commands.push_back(queued);
+    Ok(())
+}
 
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_APP_RUN_RUNTIME_COMMAND, WPARAM(0), LPARAM(0));
+fn enqueue_runtime_command(hwnd: HWND, state: &mut AppState, command: RuntimeCommand) {
+    if let Err(error) = queue_command(hwnd, state, intent::QueuedCommand::new(command)) {
+        tracing::warn!(?error, "command cancelled");
     }
 }
 
@@ -1043,19 +1117,18 @@ fn process_next_runtime_command(hwnd: HWND, state: &mut AppState) {
     if state.runtime_command_running {
         return;
     }
-
-    let Some(command) = state.pending_runtime_commands.pop_front() else {
+    let Some(queued) = state.pending_runtime_commands.pop_front() else {
         return;
     };
-
     state.runtime_command_running = true;
-    execute_runtime_command(hwnd, state, command);
+    execute_runtime_command(hwnd, state, queued);
     state.runtime_command_running = false;
-
-    if !state.pending_runtime_commands.is_empty() {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_APP_RUN_RUNTIME_COMMAND, WPARAM(0), LPARAM(0));
-        }
+    if !state.pending_runtime_commands.is_empty()
+        && unsafe { PostMessageW(Some(hwnd), WM_APP_RUN_RUNTIME_COMMAND, WPARAM(0), LPARAM(0)) }
+            .is_err()
+    {
+        state.pending_runtime_commands.clear();
+        tracing::warn!("could not schedule next command");
     }
 }
 
@@ -1103,6 +1176,10 @@ fn on_app_error(hwnd: HWND) -> LRESULT {
 }
 
 fn on_timer(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
+    if wparam.0 == JOURNAL_EXPIRY_TIMER {
+        crate::input::ring_buffer::expire_idle_input();
+        return LRESULT(0);
+    }
     if wparam.0 == PLAYGROUND_HIDE_TIMER_ID {
         with_state_mut_do(hwnd, |state| hide_playground(hwnd, state));
         return LRESULT(0);
@@ -1265,6 +1342,20 @@ mod tests {
     }
 
     #[test]
+    fn failed_wake_does_not_strand_the_next_command() {
+        let mut state = AppState::default();
+        let queued = intent::QueuedCommand::new(RuntimeCommand::AutoconvertLastWord);
+        assert!(queue_command(HWND(0xDEAD_0011usize as *mut _), &mut state, queued).is_err());
+        assert!(state.pending_runtime_commands.is_empty());
+        state.runtime_command_running = true;
+        for _ in 0..intent::QUEUE_LIMIT {
+            assert!(queue_command(HWND::default(), &mut state, queued).is_ok());
+        }
+        assert!(queue_command(HWND::default(), &mut state, queued).is_err());
+        assert_eq!(state.pending_runtime_commands.len(), intent::QUEUE_LIMIT);
+    }
+
+    #[test]
     fn enqueue_runtime_command_records_fifo_series() {
         let mut state = AppState::default();
 
@@ -1288,7 +1379,7 @@ mod tests {
             state
                 .pending_runtime_commands
                 .iter()
-                .copied()
+                .map(|queued| queued.command)
                 .collect::<Vec<_>>(),
             vec![
                 RuntimeCommand::Hotkey(HotkeyAction::ConvertLastSequence),
@@ -1316,7 +1407,7 @@ mod tests {
             state
                 .pending_runtime_commands
                 .iter()
-                .copied()
+                .map(|queued| queued.command)
                 .collect::<Vec<_>>(),
             vec![RuntimeCommand::Hotkey(HotkeyAction::SwitchLayout)]
         );

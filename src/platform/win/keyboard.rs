@@ -20,8 +20,8 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::SystemInformation::GetTickCount64,
     UI::WindowsAndMessaging::{
-        CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW,
-        SetWindowsHookExW, WH_KEYBOARD_LL,
+        CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW,
+        WH_KEYBOARD_LL,
     },
 };
 
@@ -46,7 +46,7 @@ fn now_tick_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn main_hwnd() -> Option<HWND> {
+pub(super) fn main_hwnd() -> Option<HWND> {
     let raw = MAIN_HWND.load(Ordering::Relaxed);
     if raw == 0 {
         None
@@ -156,12 +156,6 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         return unsafe { CallNextHookEx(hook, code, wparam, lparam) };
     }
 
-    let secure_status = if is_keydown {
-        super::secure_input::protect_current_context()
-    } else {
-        super::secure_input::SecureInputStatus::Unknown
-    };
-
     let decision = if is_keydown {
         handle_keydown(vk, is_mod)
     } else if is_keyup {
@@ -170,24 +164,29 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         Ok(HookDecision::Pass)
     };
 
-    if is_keydown
-        && matches!(decision.as_ref(), Ok(HookDecision::Pass))
-        && super::secure_input::should_record_input(secure_status)
-    {
-        let typed = input::ring_buffer::record_keydown(kb, vk);
-
-        if typed.is_some()
-            && crate::input::ring_buffer::last_char_triggers_autoconvert()
+    if is_keydown && !is_mod && !matches!(decision.as_ref(), Ok(HookDecision::Swallow)) {
+        input::ring_buffer::advance_revision();
+        let status = super::secure_input::protect_current_context();
+        if status == super::secure_input::SecureInputStatus::Unknown {
+            input::ring_buffer::mark_capture_unavailable();
+        }
+        if super::secure_input::should_record_input(status)
+            && input::ring_buffer::record_keydown(kb, vk).is_some()
             && let Some(hwnd) = main_hwnd()
         {
-            let _ = unsafe {
-                PostMessageW(
-                    Some(hwnd),
-                    crate::platform::ui::error_notifier::WM_APP_AUTOCONVERT,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            super::with_state_mut_do(hwnd, |state| {
+                if state.autoconvert_feature_enabled
+                    && state.autoconvert_enabled
+                    && !input::ring_buffer::last_token_autoconverted()
+                    && input::ring_buffer::last_char_triggers_autoconvert()
+                {
+                    super::enqueue_runtime_command(
+                        hwnd,
+                        state,
+                        crate::app::RuntimeCommand::AutoconvertLastWord,
+                    );
+                }
+            });
         }
     }
 
@@ -218,36 +217,18 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(hook, code, wparam, lparam) }
 }
 
-/// Installs the low level keyboard hook used for hotkey capture.
-///
-/// On failure, the error is routed through the UI error notifier. This keeps the
-/// release build observable even without logs.
-pub fn install(hwnd: HWND, state: &mut crate::app::AppState) {
+/// Install once. Failure is fatal, since a running window without a hook is inert.
+pub fn install(hwnd: HWND) -> windows::core::Result<()> {
     MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-
     if HOOK_HANDLE.load(Ordering::Relaxed) != 0 {
-        return;
+        return Ok(());
     }
-
     crate::input::ring_buffer::warm_decoder();
     crate::domain::text::multilang::warm();
-
-    match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0) } {
-        Ok(h) => {
-            HOOK_HANDLE.store(h.0 as isize, Ordering::Relaxed);
-            #[cfg(debug_assertions)]
-            tracing::info!("WH_KEYBOARD_LL installed");
-        }
-        Err(e) => {
-            crate::platform::ui::error_notifier::push(
-                hwnd,
-                state,
-                crate::platform::ui::error_notifier::T_UI,
-                "Failed to install keyboard hook",
-                &e,
-            );
-        }
-    }
+    let _ = super::secure_input::password_worker();
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0) }?;
+    HOOK_HANDLE.store(hook.0 as isize, Ordering::Relaxed);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,24 +1,17 @@
-use std::{ptr::null_mut, thread, time::Duration};
+use std::ptr::null_mut;
 
 use mapping::ConversionDirection;
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
-    UI::{
-        Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, VK_LSHIFT, VK_RSHIFT,
-        },
-        WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
-        },
-    },
+use windows::Win32::UI::{
+    Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL},
+    WindowsAndMessaging::GetForegroundWindow,
 };
 
 use super::{
     mapping,
     multilang::{self, Policy},
-    selection_probe::{CapturedSelection, SelectionProbe, probe_selection},
+    selection_probe::{CapturedSelection, FocusTarget, SelectionProbe, probe_selection},
 };
-use crate::{app::AppState, conversion::input::replace_selection_unicode, platform::win::layouts};
+use crate::{conversion::input::replace_selection_unicode, platform::win::layouts};
 
 const MAX_SELECTION_CHARS: usize = 512;
 
@@ -27,17 +20,17 @@ const MAX_SELECTION_CHARS: usize = 512;
 /// Returns `false` only when no supported selection is present. A failed probe
 /// returns `true` to suppress fallback input against an unreadable target.
 #[allow(dead_code)]
-#[tracing::instrument(level = "trace", skip(state))]
-pub fn convert_selection_if_any(state: &mut AppState) -> bool {
-    convert_selection_if_any_impl(state, SelectionDirectionMode::TextThenForeground)
+#[tracing::instrument(level = "trace")]
+pub fn convert_selection_if_any() -> bool {
+    convert_selection_if_any_impl(SelectionDirectionMode::TextThenForeground)
 }
 
-pub fn smart_convert_selection_if_any(state: &mut AppState) -> bool {
-    convert_selection_if_any_impl(state, SelectionDirectionMode::TextOnly)
+pub fn smart_convert_selection_if_any() -> bool {
+    convert_selection_if_any_impl(SelectionDirectionMode::TextOnly)
 }
 
-fn convert_selection_if_any_impl(state: &mut AppState, mode: SelectionDirectionMode) -> bool {
-    match convert_selection_outcome(state, MAX_SELECTION_CHARS, mode) {
+fn convert_selection_if_any_impl(mode: SelectionDirectionMode) -> bool {
+    match convert_selection_outcome(MAX_SELECTION_CHARS, mode) {
         ConvertOutcome::Noop => false,
         ConvertOutcome::Ok | ConvertOutcome::Cancelled => true,
         ConvertOutcome::Err(e) => {
@@ -47,15 +40,15 @@ fn convert_selection_if_any_impl(state: &mut AppState, mode: SelectionDirectionM
     }
 }
 
-pub fn convert_selection(state: &mut AppState) {
-    convert_selection_impl(state, SelectionDirectionMode::TextThenForeground);
+pub fn convert_selection() {
+    convert_selection_impl(SelectionDirectionMode::TextThenForeground);
 }
 
-pub fn smart_convert_selection(state: &mut AppState) {
-    convert_selection_impl(state, SelectionDirectionMode::TextOnly);
+pub fn smart_convert_selection() {
+    convert_selection_impl(SelectionDirectionMode::TextOnly);
 }
 
-fn convert_selection_impl(state: &mut AppState, mode: SelectionDirectionMode) {
+fn convert_selection_impl(mode: SelectionDirectionMode) {
     tracing::trace!("convert_selection called");
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
@@ -63,12 +56,7 @@ fn convert_selection_impl(state: &mut AppState, mode: SelectionDirectionMode) {
         return;
     }
 
-    if !wait_shift_released(150) {
-        tracing::info!("wait_shift_released returned false");
-        return;
-    }
-
-    match convert_selection_outcome(state, MAX_SELECTION_CHARS, mode) {
+    match convert_selection_outcome(MAX_SELECTION_CHARS, mode) {
         ConvertOutcome::Noop => tracing::trace!("no selection"),
         ConvertOutcome::Ok | ConvertOutcome::Cancelled => {}
         ConvertOutcome::Err(e) => {
@@ -97,19 +85,18 @@ enum ConvertOutcome {
 /// Attempts to convert selection and returns a high level outcome.
 ///
 /// Revalidates the captured target, selection range and text before input.
-fn convert_selection_outcome(
-    state: &mut AppState,
-    max_chars: usize,
-    mode: SelectionDirectionMode,
-) -> ConvertOutcome {
+fn convert_selection_outcome(max_chars: usize, mode: SelectionDirectionMode) -> ConvertOutcome {
     let selection = match probe_selection(max_chars) {
         SelectionProbe::Absent => return ConvertOutcome::Noop,
         // A busy or unreadable target must not fall through to last-word deletion.
-        SelectionProbe::Blocked => return ConvertOutcome::Cancelled,
+        SelectionProbe::Blocked => {
+            crate::platform::win::intent::note("Selection unavailable");
+            return ConvertOutcome::Cancelled;
+        }
         SelectionProbe::Selected(selection) => selection,
     };
 
-    match convert_selection_from_text(state, &selection, mode) {
+    match convert_selection_from_text(&selection, mode) {
         Ok(()) => ConvertOutcome::Ok,
         Err(e) => ConvertOutcome::Err(e),
     }
@@ -129,7 +116,6 @@ enum ConvertSelectionError {
 ///
 /// Keyboard layout switching is best effort and does not affect the result.
 fn convert_selection_from_text(
-    _state: &mut AppState,
     selection: &CapturedSelection,
     mode: SelectionDirectionMode,
 ) -> Result<(), ConvertSelectionError> {
@@ -146,43 +132,30 @@ fn convert_selection_from_text(
         layouts::foreground_layout()
     };
     let Some(plan) = multilang::plan_text(text, source, policy) else {
+        crate::platform::win::intent::note("No conversion plan");
         return Ok(());
     };
     let converted = plan.text;
 
-    thread::sleep(Duration::from_millis(u64::from(
-        crate::config::CONVERSION_DELAY_MS,
-    )));
-
-    if !selection.is_current() {
-        return Err(ConvertSelectionError::TargetChanged);
-    }
-
-    // One SendInput call keeps Delete, insertion and reselection together.
-    // Recheck cheap window identity immediately before submitting that batch.
-    if !replace_selection_unicode(&converted, || selection.target.is_current()) {
+    // Revalidate the actual range after building the batch and checking field
+    // protection. A shared HWND alone cannot identify a browser selection.
+    let mut changed = false;
+    if !replace_selection_unicode(&converted, || {
+        changed = !selection.is_current();
+        !changed
+    }) {
+        if changed {
+            crate::platform::win::intent::note("Selection changed");
+            return Err(ConvertSelectionError::TargetChanged);
+        }
         return Err(ConvertSelectionError::InputRejected);
     }
 
+    crate::input::ring_buffer::invalidate();
     if selection.target.is_current() {
-        let _ =
-            layouts::activate_layout_for_window(plan.target, selection.target.foreground_hwnd());
+        let _ = layouts::activate_layout_for_window(plan.target, selection.target);
     }
     Ok(())
-}
-
-/// Returns the current foreground window, or `None` if it is null.
-fn foreground_window() -> Option<HWND> {
-    let fg = unsafe { GetForegroundWindow() };
-    (!fg.0.is_null()).then_some(fg)
-}
-
-/// Returns the current keyboard layout for the thread owning `fg`.
-fn current_layout_for_window(fg: HWND) -> HKL {
-    unsafe {
-        let tid = GetWindowThreadProcessId(fg, None);
-        GetKeyboardLayout(tid)
-    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -222,8 +195,8 @@ fn expected_direction_for_layout(hkl: HKL) -> Option<ConversionDirection> {
 }
 
 pub(crate) fn expected_direction_for_foreground_window() -> Option<ConversionDirection> {
-    let fg = foreground_window()?;
-    let layout = current_layout_for_window(fg);
+    let focus = FocusTarget::capture()?;
+    let layout = unsafe { GetKeyboardLayout(focus.thread_id()) };
     expected_direction_for_layout(layout)
 }
 
@@ -253,33 +226,18 @@ fn installed_layouts() -> Vec<HKL> {
     layouts
 }
 
-/// Switches the keyboard layout for the current foreground window to the next installed layout.
-///
-/// Algorithm:
-/// - obtains the foreground window
-/// - reads the current layout for that window thread
-/// - enumerates installed layouts
-/// - selects the next one cyclically
-/// - posts `WM_INPUTLANGCHANGEREQUEST` to the window
-///
-/// Returns `Ok(())` when the operation is completed or skipped:
-/// - no foreground window
-/// - no layouts available
-///
-/// Returns `Err` only if posting the request fails.
+/// Cycle the layouts installed for the focused input thread.
 pub fn switch_keyboard_layout() -> windows::core::Result<()> {
-    let Some(fg) = foreground_window() else {
+    let Some(focus) = FocusTarget::capture() else {
         return Ok(());
     };
-
-    let cur = current_layout_for_window(fg);
+    let cur = unsafe { GetKeyboardLayout(focus.thread_id()) };
     let layouts = installed_layouts();
     if layouts.is_empty() {
         return Ok(());
     }
-
     let next = next_layout(&layouts, cur);
-    post_layout_change(fg, next)
+    layouts::activate_layout_for_window(layouts::LayoutId(next.0 as usize), focus)
 }
 
 /// Returns the next layout in `layouts` after `cur`, cycling back to the first.
@@ -291,42 +249,6 @@ fn next_layout(layouts: &[HKL], cur: HKL) -> HKL {
         .position(|&h| h == cur)
         .and_then(|i| layouts.get((i + 1) % layouts.len()).copied())
         .unwrap_or(cur)
-}
-
-/// Posts a layout change request message to the foreground window.
-///
-/// Uses `WM_INPUTLANGCHANGEREQUEST`. The `hkl` is passed through `LPARAM`.
-fn post_layout_change(fg: HWND, hkl: HKL) -> windows::core::Result<()> {
-    unsafe {
-        PostMessageW(
-            Some(fg),
-            WM_INPUTLANGCHANGEREQUEST,
-            WPARAM(0),
-            LPARAM(hkl.0 as isize),
-        )?;
-    }
-    Ok(())
-}
-
-/// Waits until both left and right Shift keys are released or the timeout elapses.
-///
-/// Returns `true` as soon as neither Shift key is currently pressed.
-pub fn wait_shift_released(timeout_ms: u64) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
-
-    while std::time::Instant::now() < deadline {
-        let l = unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) }.cast_unsigned();
-        let r = unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) }.cast_unsigned();
-
-        let released = (l & 0x8000) == 0 && (r & 0x8000) == 0;
-        if released {
-            return true;
-        }
-
-        thread::sleep(Duration::from_millis(1));
-    }
-
-    false
 }
 
 /// Checks whether text is eligible for selection conversion.

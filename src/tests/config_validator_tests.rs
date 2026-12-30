@@ -364,18 +364,25 @@ fn duplicates_across_non_adjacent_actions_err() {
 }
 
 #[test]
-fn different_max_gap_is_not_duplicate_current_behavior() {
+fn different_gaps_still_match_the_same_gesture() {
     let s1 = seq1_gap(MOD_CONTROL.0, u32::from(b'K'), 200);
     let s2 = seq1_gap(MOD_CONTROL.0, u32::from(b'K'), 400);
 
-    assert_ok(mk_cfg(Some(s1), Some(s2), None, None, None));
+    assert_has_common_error_shape(&assert_err(mk_cfg(Some(s1), Some(s2), None, None, None)));
 }
 
 #[test]
-fn different_mods_vks_is_not_duplicate_current_behavior() {
+fn any_side_overlaps_an_explicit_modifier_side() {
     let s1 = seq1_modsvks(MOD_CONTROL.0, 0, u32::from(b'K'));
     let s2 = seq1_modsvks(MOD_CONTROL.0, 1, u32::from(b'K'));
 
+    assert_has_common_error_shape(&assert_err(mk_cfg(Some(s1), Some(s2), None, None, None)));
+}
+
+#[test]
+fn two_explicit_modifier_sides_are_distinct() {
+    let s1 = seq1_modsvks(MOD_CONTROL.0, 1, u32::from(b'K'));
+    let s2 = seq1_modsvks(MOD_CONTROL.0, 2, u32::from(b'K'));
     assert_ok(mk_cfg(Some(s1), Some(s2), None, None, None));
 }
 

@@ -8,9 +8,9 @@ pub(crate) mod multilang;
 #[cfg(windows)]
 mod ranking;
 #[cfg(windows)]
-mod selection_probe;
+pub(crate) mod selection_probe;
 #[cfg(windows)]
 mod smart;
 
 #[cfg(windows)]
-pub use convert::{switch_keyboard_layout, wait_shift_released};
+pub use convert::switch_keyboard_layout;

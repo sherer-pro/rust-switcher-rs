@@ -1,10 +1,6 @@
-use std::{
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
 };
 
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -14,10 +10,9 @@ use super::{
     mapping::{ConversionDirection, conversion_direction_for_text, convert_ru_en_with_direction},
     multilang::{self, Policy},
     selection_probe::FocusTarget,
-    smart, switch_keyboard_layout, wait_shift_released,
+    smart, switch_keyboard_layout,
 };
 use crate::{
-    app::AppState,
     conversion::input::replace_before_caret,
     input_journal::{InputRun, LayoutTag, RunKind, RunOrigin},
     platform::win::layouts,
@@ -70,8 +65,8 @@ fn convert_sequence_runs(runs: &[InputRun], mode: DirectionMode) -> String {
 
     out
 }
-pub fn convert_last_word(state: &mut AppState) {
-    let _ = convert_last_word_if_any(state);
+pub fn convert_last_word() {
+    let _ = convert_last_word_if_any();
 }
 
 /// Converts the last word when a current-line word is available.
@@ -79,23 +74,23 @@ pub fn convert_last_word(state: &mut AppState) {
 /// Returns `true` when a conversion was attempted or deliberately rejected.
 /// Returns `false` only when no word is available at the caret, allowing a
 /// shared layout-switch hotkey to fall back to switching the input layout.
-pub fn convert_last_word_if_any(state: &mut AppState) -> bool {
-    convert_last_word_impl(state, true, DirectionMode::LayoutFirst)
+pub fn convert_last_word_if_any() -> bool {
+    convert_last_word_impl(true, DirectionMode::LayoutFirst)
 }
 
-pub fn convert_last_sequence(state: &mut AppState) {
-    convert_last_sequence_impl(state, true, DirectionMode::LayoutFirst);
+pub fn convert_last_sequence() {
+    convert_last_sequence_impl(true, DirectionMode::LayoutFirst);
 }
 
-pub fn smart_convert_last_word(state: &mut AppState) {
-    let _ = convert_last_word_impl(state, true, DirectionMode::TextFirst);
+pub fn smart_convert_last_word() {
+    let _ = convert_last_word_impl(true, DirectionMode::TextFirst);
 }
 
-pub fn smart_convert_last_sequence(state: &mut AppState) {
-    convert_last_sequence_impl(state, true, DirectionMode::TextFirst);
+pub fn smart_convert_last_sequence() {
+    convert_last_sequence_impl(true, DirectionMode::TextFirst);
 }
 
-pub fn autoconvert_last_word(state: &mut AppState) {
+pub fn autoconvert_last_word() {
     if !foreground_window_alive() {
         tracing::warn!("foreground window is null");
         return;
@@ -107,8 +102,7 @@ pub fn autoconvert_last_word(state: &mut AppState) {
             return;
         }
     };
-    sleep_before_convert(state);
-    if crate::platform::win::secure_input::protect_current_context().is_secure() {
+    if crate::platform::win::secure_input::protect_current_context().blocks_text() {
         return;
     }
     let target = FocusTarget::capture();
@@ -143,7 +137,7 @@ pub fn autoconvert_last_word(state: &mut AppState) {
             crate::input_journal::mark_last_token_autoconverted();
             restore.commit();
             if let Some(target) = restore.target.filter(|target| target.is_current()) {
-                let _ = layouts::activate_layout_for_window(plan.target, target.foreground_hwnd());
+                let _ = layouts::activate_layout_for_window(plan.target, target);
             }
         }
         return;
@@ -215,7 +209,7 @@ impl Drop for JournalRestore<'_> {
             return;
         }
         if self.target.is_some()
-            && crate::platform::win::secure_input::protect_current_context().is_secure()
+            && crate::platform::win::secure_input::protect_current_context().blocks_text()
         {
             return;
         }
@@ -255,7 +249,7 @@ impl Drop for JournalRestoreSequence<'_> {
             return;
         }
         if self.target.is_some()
-            && crate::platform::win::secure_input::protect_current_context().is_secure()
+            && crate::platform::win::secure_input::protect_current_context().blocks_text()
         {
             return;
         }
@@ -552,22 +546,18 @@ fn apply_last_word_replacement(
     }
 }
 
-#[tracing::instrument(level = "trace", skip(state))]
-fn convert_last_word_impl(state: &mut AppState, switch_layout: bool, mode: DirectionMode) -> bool {
+#[tracing::instrument(level = "trace")]
+fn convert_last_word_impl(switch_layout: bool, mode: DirectionMode) -> bool {
     if !foreground_window_alive() {
         tracing::warn!("foreground window is null");
         return true;
     }
-    if switch_layout && !wait_shift_released(150) {
-        tracing::info!("wait_shift_released returned false");
-        return true;
-    }
-    sleep_before_convert(state);
-    if crate::platform::win::secure_input::protect_current_context().is_secure() {
+    if crate::platform::win::secure_input::protect_current_context().blocks_text() {
         return true;
     }
     let target = FocusTarget::capture();
     let Some(payload) = take_last_word_payload() else {
+        crate::platform::win::intent::note("No complete text");
         tracing::info!("journal: no last word");
         return false;
     };
@@ -582,6 +572,7 @@ fn convert_last_word_impl(state: &mut AppState, switch_layout: bool, mode: Direc
             DirectionMode::TextFirst => Policy::Smart,
         };
         let Some(plan) = multilang::plan_runs(std::slice::from_ref(&payload.run), policy) else {
+            crate::platform::win::intent::note("No conversion plan");
             return true;
         };
         if !restore.target_is_current() {
@@ -596,7 +587,7 @@ fn convert_last_word_impl(state: &mut AppState, switch_layout: bool, mode: Direc
             if switch_layout
                 && let Some(target) = restore.target.filter(|target| target.is_current())
             {
-                let _ = layouts::activate_layout_for_window(plan.target, target.foreground_hwnd());
+                let _ = layouts::activate_layout_for_window(plan.target, target);
             }
         }
         return true;
@@ -612,7 +603,7 @@ fn convert_last_word_impl(state: &mut AppState, switch_layout: bool, mode: Direc
         restore.commit();
         if switch_layout {
             match switch_keyboard_layout() {
-                Ok(()) => tracing::trace!("layout switched"),
+                Ok(()) => tracing::trace!("layout requested"),
                 Err(e) => tracing::warn!(error = ?e, "layout switch failed"),
             }
         }
@@ -623,22 +614,18 @@ fn convert_last_word_impl(state: &mut AppState, switch_layout: bool, mode: Direc
     true
 }
 
-#[tracing::instrument(level = "trace", skip(state))]
-fn convert_last_sequence_impl(state: &mut AppState, switch_layout: bool, mode: DirectionMode) {
+#[tracing::instrument(level = "trace")]
+fn convert_last_sequence_impl(switch_layout: bool, mode: DirectionMode) {
     if !foreground_window_alive() {
         tracing::warn!("foreground window is null");
         return;
     }
-    if switch_layout && !wait_shift_released(150) {
-        tracing::info!("wait_shift_released returned false");
-        return;
-    }
-    sleep_before_convert(state);
-    if crate::platform::win::secure_input::protect_current_context().is_secure() {
+    if crate::platform::win::secure_input::protect_current_context().blocks_text() {
         return;
     }
     let target = FocusTarget::capture();
     let Some(payload) = take_last_sequence_payload() else {
+        crate::platform::win::intent::note("No complete text");
         tracing::info!("journal: no last sequence");
         return;
     };
@@ -657,6 +644,7 @@ fn convert_last_sequence_impl(state: &mut AppState, switch_layout: bool, mode: D
             DirectionMode::TextFirst => Policy::Smart,
         };
         let Some(plan) = multilang::plan_runs(&payload.runs, policy) else {
+            crate::platform::win::intent::note("No conversion plan");
             return;
         };
         if !restore.target_is_current() {
@@ -672,7 +660,7 @@ fn convert_last_sequence_impl(state: &mut AppState, switch_layout: bool, mode: D
             if switch_layout
                 && let Some(target) = restore.target.filter(|target| target.is_current())
             {
-                let _ = layouts::activate_layout_for_window(plan.target, target.foreground_hwnd());
+                let _ = layouts::activate_layout_for_window(plan.target, target);
             }
         }
         return;
@@ -688,7 +676,7 @@ fn convert_last_sequence_impl(state: &mut AppState, switch_layout: bool, mode: D
         restore.commit();
         if switch_layout {
             match switch_keyboard_layout() {
-                Ok(()) => tracing::trace!("layout switched"),
+                Ok(()) => tracing::trace!("layout requested"),
                 Err(e) => tracing::warn!(error = ?e, "layout switch failed"),
             }
         }
@@ -700,11 +688,6 @@ fn convert_last_sequence_impl(state: &mut AppState, switch_layout: bool, mode: D
 fn foreground_window_alive() -> bool {
     let fg = unsafe { GetForegroundWindow() };
     !fg.0.is_null()
-}
-fn sleep_before_convert(_state: &AppState) {
-    let delay_ms = crate::config::CONVERSION_DELAY_MS;
-    tracing::trace!(delay_ms, "sleep before convert");
-    thread::sleep(Duration::from_millis(u64::from(delay_ms)));
 }
 struct LastRunPayload {
     run: InputRun,

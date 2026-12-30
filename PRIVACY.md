@@ -45,7 +45,8 @@ journaled and manual, smart, selection, and automatic text conversions are block
 Selection probes also check before reading control text. Layout switching and
 the AutoConvert toggle remain available.
 
-Unknown detection remains fail-open so ordinary typing is not disabled globally.
+When the application cannot determine a field's protection status, it clears
+the journal and skips text capture and conversion. Normal typing continues.
 Custom controls that expose neither password signal, cross-integrity restrictions,
 and focus changes between API calls remain limitations. Detection does not read
 password contents. Freed memory is not securely overwritten.
@@ -54,18 +55,17 @@ password contents. Freed memory is not securely overwritten.
 
 - The active input journal keeps up to 4,096 Unicode characters, together with
   layout and editing context. Older text is dropped as the journal reaches
-  its limit. The active journal has no two-minute expiry timer.
-- When the editing focus changes, the application may cache a copy of that
-  context's journal so recent text can be restored when you return. Each
-  cached journal has the same 4,096-character limit; multiple contexts can
-  retain more than 4,096 characters in total.
-- Cached entries expire after two minutes from caching. Expiry is checked
-  when the application processes a relevant focus change, not by a background
-  deletion timer. Expired entries may therefore remain in memory until that
-  check or process exit, but are removed before cache restoration.
+  its limit. A conversion may hold a temporary copy while it runs.
+- The application may cache up to eight other journals, each with the same
+  character limit. It checks the two-minute expiry before restoring a journal.
+- A timer checks every 15 seconds for expired entries and clears input after
+  two minutes of inactivity. Windows may delay timer messages. A session lock
+  notification also clears retained input when available.
+- The tray tooltip shows the last result, elapsed time and session counters.
+  These statistics contain no typed text or window identifiers.
 - Selection buffers and selection metadata are separate from the journal.
-  UI Automation selection references can remain until a later probe replaces
-  them or the process exits.
+  UI Automation can hold references to the previous focused element and
+  selection until a later probe replaces them or the process exits.
 
 The application does not save these journals or selections to a history file
 or its settings file. Exiting ends their live process storage. Rust Switcher

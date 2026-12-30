@@ -208,6 +208,7 @@ pub struct SequenceProgress {
 
 #[derive(Debug, Clone, Copy)]
 pub struct DeferredSequenceHotkey {
+    pub(crate) context: crate::platform::win::intent::InputContext,
     pub slot: HotkeySlot,
 }
 
@@ -251,6 +252,8 @@ pub struct AppState {
     /// Active (already applied) sequences used by the runtime hotkey recognizer.
     /// This must NOT be tied to temporary edits in the UI.
     pub active_hotkey_sequences: HotkeySequenceValues,
+    /// Last successful system registration, independent of the unsaved form.
+    pub registered_hotkeys: Option<config::Config>,
 
     /// The already applied pause hotkeys. These are kept separately from the
     /// editable values so toggling AutoConvert in the UI never activates an
@@ -266,7 +269,7 @@ pub struct AppState {
     pub deferred_sequence_hotkey: Option<DeferredSequenceHotkey>,
 
     /// Serialized runtime commands triggered by hotkeys/autoconvert.
-    pub pending_runtime_commands: VecDeque<RuntimeCommand>,
+    pub(crate) pending_runtime_commands: VecDeque<crate::platform::win::intent::QueuedCommand>,
     pub runtime_command_running: bool,
 
     pub active_switch_layout_sequence: Option<config::HotkeySequence>,
@@ -306,7 +309,7 @@ impl AppState {
 
         self.pending_runtime_commands.retain(|command| {
             !matches!(
-                command,
+                command.command,
                 RuntimeCommand::AutoconvertLastWord
                     | RuntimeCommand::Hotkey(HotkeyAction::PauseToggle)
             )
@@ -455,12 +458,14 @@ mod tests {
             },
             deferred_sequence_hotkey: Some(DeferredSequenceHotkey {
                 slot: HotkeySlot::Pause,
+                context: crate::platform::win::intent::InputContext::capture(),
             }),
             pending_runtime_commands: [
                 RuntimeCommand::AutoconvertLastWord,
                 RuntimeCommand::Hotkey(HotkeyAction::PauseToggle),
                 RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord),
             ]
+            .map(crate::platform::win::intent::QueuedCommand::new)
             .into(),
             ..Default::default()
         };
@@ -480,7 +485,7 @@ mod tests {
             state
                 .pending_runtime_commands
                 .iter()
-                .copied()
+                .map(|queued| queued.command)
                 .collect::<Vec<_>>(),
             vec![RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord)]
         );

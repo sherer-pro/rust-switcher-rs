@@ -22,21 +22,26 @@ Before journaling and text conversion, detection checks UI Automation
 A positive signal clears the active journal, every cached context, and decoder
 composition. Physical text is not recorded and Last Word, Last Sequence,
 Selection, smart conversion, and AutoConvert conversion are blocked.
-Checks also run after conversion delays, before selection reads, and before
+Checks also run before selection reads and before
 sending replacement input. Pause toggle and Switch Layout are unaffected.
 
-Unknown results fail open. Custom controls without either signal, integrity
-boundaries, and focus races cannot be completely covered. Detection reads
-properties, not field contents. UI Automation provider latency needs validation
-in real applications.
+An unknown result blocks journaling and text replacement. Physical typing
+continues. A dedicated MTA worker reuses its UI Automation client and queries
+the current field on every check. The caller waits at most 25 ms for a reply.
+Standard native edits can also supply their password status through Win32.
+An editor can misreport its status. Focus can change between the final check
+and SendInput. The application cannot guarantee atomic delivery to one field.
 
 ## Memory, storage, and privileges
 
 The global low-level keyboard hook is still active outside password fields.
-Each journal holds at most 4,096 Unicode characters, only in RAM. The active
-journal has no expiry timer. Per-context cache restoration has a two-minute TTL;
-expiry is pruned on context changes rather than by a deletion timer. Multiple
-contexts can retain more than 4,096 characters in total. Memory is not zeroized.
+Each journal holds at most 4,096 Unicode characters in RAM. Up to eight
+cached journals and a private working copy per active conversion can coexist
+with the live journal. Cache entries expire after two minutes. A 15-second
+window timer prunes them and clears input after two minutes of inactivity.
+Session lock clears retained input when Windows delivers the registered
+notification. Timer and notification delivery are best effort. Memory is
+not zeroized.
 No journals are serialized or deliberately included in crash dumps.
 
 Settings are stored at `%APPDATA%\RustSwitcher\config.json`; debug builds use

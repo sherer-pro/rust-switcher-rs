@@ -1,7 +1,11 @@
-#[cfg(windows)]
-use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::MutexGuard;
+#[cfg(windows)]
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use std::{
     collections::VecDeque,
     sync::{Mutex, OnceLock},
@@ -58,7 +62,70 @@ pub fn test_guard() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+// The hook owns the live journal. A conversion operates on a private copy
+// while it waits for the editor, and can publish it only in the original epoch.
+#[cfg(windows)]
+static REVISION: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+thread_local! {
+    static SNAPSHOT: RefCell<Option<InputJournal>> = const { RefCell::new(None) };
+}
+
+#[cfg(windows)]
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub fn advance_revision() {
+    REVISION.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(windows)]
+pub fn with_conversion_snapshot(expected: u64, execute: impl FnOnce() -> bool) -> bool {
+    let snapshot = with_live_journal(|journal| {
+        if revision() != expected {
+            return None;
+        }
+        if journal.last_fg_hwnd != 0 {
+            journal.invalidate_if_foreground_changed();
+        }
+        Some(journal.clone())
+    });
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    SNAPSHOT.set(Some(snapshot));
+    let publish = execute();
+    let Some(snapshot) = SNAPSHOT.take() else {
+        return false;
+    };
+    with_live_journal(|journal| {
+        if !publish || revision() != expected {
+            return false;
+        }
+        *journal = snapshot;
+        true
+    })
+}
+
+#[cfg(windows)]
+fn in_snapshot() -> bool {
+    SNAPSHOT.with_borrow(Option::is_some)
+}
+
 fn with_journal_mut<R>(f: impl FnOnce(&mut InputJournal) -> R) -> R {
+    #[cfg(windows)]
+    if in_snapshot() {
+        return SNAPSHOT
+            .with_borrow_mut(|value| f(value.get_or_insert_with(InputJournal::default)));
+    }
+    with_live_journal(f)
+}
+
+fn with_live_journal<R>(f: impl FnOnce(&mut InputJournal) -> R) -> R {
     let mut guard = match journal().lock() {
         Ok(g) => g,
         Err(poison) => {
@@ -270,7 +337,16 @@ impl InputJournal {
 
     #[cfg(any(test, windows))]
     fn push_text_internal(&mut self, text: &str, layout: LayoutTag, origin: RunOrigin) {
-        if text.is_empty() || self.capture_unavailable {
+        if self.capture_unavailable {
+            // Only a newly decoded physical boundary can end an unknown word.
+            // Keep the truncation flag so phrase conversion cannot cross it.
+            if origin != RunOrigin::Physical || !text.starts_with(char::is_whitespace) {
+                return;
+            }
+            self.clear();
+            self.prefix_truncated = true;
+        }
+        if text.is_empty() {
             return;
         }
 
@@ -469,10 +545,21 @@ impl InputJournal {
             && match (self.last_focus_key, key) {
                 (Some(prev), Some(next)) => same_focus_identity(prev, next),
                 (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => true,
+                (Some(_), None) | (None, Some(_)) => false,
             }
         {
             self.last_focus_key = key;
+            return;
+        }
+
+        if raw == self.last_fg_hwnd && (key.is_none() || self.last_focus_key.is_none()) {
+            // Losing a signature breaks continuity even inside one top-level window.
+            let incomplete = self.capture_unavailable || self.pending_dead_key;
+            self.clear();
+            self.capture_unavailable = incomplete;
+            self.last_focus_key = key;
+            with_journal_cache_mut(|cache| cache.retain(|k, _| k.foreground_hwnd != raw));
+            layout_decode::reset();
             return;
         }
 
@@ -490,6 +577,14 @@ impl InputJournal {
             if self.last_fg_hwnd != 0
                 && let Some(last_key) = self.last_focus_key
             {
+                if cache.len() >= 8
+                    && let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, value)| value.updated_ms)
+                        .map(|(key, _)| *key)
+                {
+                    cache.remove(&oldest);
+                }
                 cache.insert(
                     last_key,
                     CachedJournal {
@@ -539,14 +634,11 @@ impl InputJournal {
 
     #[cfg(any(test, windows))]
     fn chars_before_caret_rev(&self) -> impl Iterator<Item = char> + '_ {
-        let prefix_len = self.total_chars.saturating_sub(self.caret_from_end);
         self.runs
             .iter()
-            .flat_map(|run| run.text.chars())
-            .take(prefix_len)
-            .collect::<Vec<_>>()
-            .into_iter()
             .rev()
+            .flat_map(|run| run.text.chars().rev())
+            .skip(self.caret_from_end)
     }
 
     fn take_last_layout_run_with_suffix(&mut self) -> Option<(InputRun, Vec<InputRun>)> {
@@ -964,14 +1056,18 @@ fn decode_typed_text(kb: &KBDLLHOOKSTRUCT, vk: VIRTUAL_KEY) -> Option<DecodedTex
         return None;
     }
 
-    let tid = unsafe { GetWindowThreadProcessId(fg, None) };
-    let hkl = unsafe { GetKeyboardLayout(tid) };
-    let layout = layout_tag_from_hkl(hkl);
-
     let Some(focus) = current_focus_cache_key(fg) else {
         mark_capture_unavailable();
         return None;
     };
+    let owner = windows::Win32::Foundation::HWND(focus.focus_hwnd as *mut _);
+    let tid = unsafe { GetWindowThreadProcessId(owner, None) };
+    if tid == 0 {
+        mark_capture_unavailable();
+        return None;
+    }
+    let hkl = unsafe { GetKeyboardLayout(tid) };
+    let layout = layout_tag_from_hkl(hkl);
 
     let mut state = [0u8; 256];
     if unsafe { GetKeyboardState(&mut state) }.is_err() {
@@ -1049,12 +1145,23 @@ fn capture_decode_result(
 }
 
 #[cfg(windows)]
-fn mark_capture_unavailable() {
+pub fn mark_capture_unavailable() {
     layout_decode::reset();
     with_journal_mut(|journal| {
         journal.clear();
         journal.capture_unavailable = true;
     });
+}
+
+#[cfg(windows)]
+pub fn expire_idle_input() {
+    let now = unsafe { GetTickCount64() };
+    let last = LAST_INPUT.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) >= FOREGROUND_CACHE_TTL_MS {
+        clear_secure_input_data();
+    } else {
+        with_journal_cache_mut(|cache| prune_stale_foreground_cache(cache, now));
+    }
 }
 
 #[cfg(windows)]
@@ -1068,6 +1175,7 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
     if is_modifier_vk(vk) {
         return None;
     }
+    LAST_INPUT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
     with_journal_mut(InputJournal::invalidate_if_foreground_changed);
 
     enum JournalAction {
@@ -1183,9 +1291,11 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
 
 #[must_use]
 pub fn take_last_layout_run_with_suffix() -> Option<(InputRun, Vec<InputRun>)> {
+    #[cfg(windows)]
+    let refresh_focus = !in_snapshot();
     with_journal_mut(|j| {
         #[cfg(windows)]
-        if j.last_fg_hwnd != 0 {
+        if refresh_focus && j.last_fg_hwnd != 0 {
             j.invalidate_if_foreground_changed();
         }
         if j.pending_dead_key || j.capture_unavailable {
@@ -1209,9 +1319,11 @@ pub fn take_last_programmatic_sequence_with_suffix() -> Option<(Vec<InputRun>, V
 
 #[must_use]
 pub fn take_last_sequence_with_suffix() -> Option<(Vec<InputRun>, Vec<InputRun>)> {
+    #[cfg(windows)]
+    let refresh_focus = !in_snapshot();
     with_journal_mut(|j| {
         #[cfg(windows)]
-        if j.last_fg_hwnd != 0 {
+        if refresh_focus && j.last_fg_hwnd != 0 {
             j.invalidate_if_foreground_changed();
         }
         if j.pending_dead_key || j.capture_unavailable {
@@ -1286,9 +1398,20 @@ pub fn clear_foreground_cache_for_test() {
 /// Clear all retained text and decoder composition when a secure field is detected.
 #[cfg(any(test, windows))]
 pub fn clear_secure_input_data() {
-    invalidate();
     #[cfg(windows)]
-    with_journal_cache_mut(HashMap::clear);
+    {
+        advance_revision();
+        LAST_INPUT.store(0, Ordering::Relaxed);
+        layout_decode::reset();
+        with_live_journal(|j| {
+            j.clear();
+            j.last_fg_hwnd = 0;
+            j.last_focus_key = None;
+            with_journal_cache_mut(HashMap::clear);
+        });
+    }
+    #[cfg(not(windows))]
+    invalidate();
 }
 
 #[cfg(test)]
@@ -1652,6 +1775,78 @@ mod tests {
             assert!(take_last_sequence_with_suffix().is_none());
         }
         invalidate();
+    }
+
+    #[test]
+    fn snapshot_can_extract_and_commit_both_word_and_phrase() {
+        let _guard = test_guard();
+        invalidate();
+        push_text("example");
+        assert!(with_conversion_snapshot(revision(), || {
+            let (word, _) = take_last_layout_run_with_suffix().expect("complete word");
+            assert_eq!(word.text, "example");
+            push_text("new phrase");
+            true
+        }));
+        assert!(with_conversion_snapshot(revision(), || {
+            let (runs, _) = take_last_sequence_with_suffix().expect("complete phrase");
+            assert_eq!(
+                runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+                "new phrase"
+            );
+            true
+        }));
+        assert!(runs_snapshot().is_empty());
+        invalidate();
+    }
+
+    #[test]
+    fn stale_conversion_cannot_overwrite_new_typing() {
+        let _guard = test_guard();
+        invalidate();
+        push_text("before");
+        assert!(!with_conversion_snapshot(revision(), || {
+            invalidate();
+            advance_revision();
+            with_live_journal(|journal| {
+                journal.push_text_internal("x", LayoutTag::En, RunOrigin::Physical)
+            });
+            true
+        }));
+        assert_eq!(
+            runs_snapshot()
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>(),
+            "beforex"
+        );
+        invalidate();
+    }
+
+    #[test]
+    fn unknown_focus_breaks_same_window_journal_continuity() {
+        let _guard = test_guard();
+        invalidate();
+        test_switch_foreground_control(1001, 101, 101, 1, 1000);
+        push_run(test_run("first", LayoutTag::En));
+        test_switch_foreground_without_signature(1001, 1010);
+        test_switch_foreground_control(1001, 102, 102, 1, 1020);
+        assert!(runs_snapshot().is_empty());
+        invalidate();
+    }
+
+    #[test]
+    fn physical_boundary_recovers_word_but_not_incomplete_phrase() {
+        let mut journal = InputJournal::new(64);
+        journal.capture_unavailable = true;
+        for text in ["suffix", " ", "complete"] {
+            journal.push_text_internal(text, LayoutTag::En, RunOrigin::Physical);
+        }
+        assert!(journal.take_last_sequence_with_suffix().is_none());
+        let (word, _) = journal
+            .take_last_layout_run_with_suffix()
+            .expect("known complete word");
+        assert_eq!(word.text, "complete");
     }
 
     #[test]

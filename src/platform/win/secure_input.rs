@@ -1,23 +1,20 @@
-use windows::{
-    Win32::{
-        Foundation::{GetLastError, HWND, RPC_E_CHANGED_MODE, SetLastError, WIN32_ERROR},
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize,
-        },
-        UI::{
-            Accessibility::{CUIAutomation, IUIAutomation},
-            WindowsAndMessaging::{
-                ES_PASSWORD, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-                GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
-            },
-        },
+use std::{sync::OnceLock, time::Duration};
+
+use windows::Win32::{
+    Foundation::{GetLastError, HWND, SetLastError, WIN32_ERROR},
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    },
+    UI::{
+        Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement},
+        WindowsAndMessaging::{ES_PASSWORD, GWL_STYLE, GetClassNameW, GetWindowLongPtrW},
     },
 };
 
 use crate::{
-    app::RuntimeCommand,
-    input::hotkeys::HotkeyAction,
+    app::RuntimeCommand, domain::text::selection_probe::FocusTarget, input::hotkeys::HotkeyAction,
+    utils::bounded_worker::BoundedWorker,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,8 +25,8 @@ pub(crate) enum SecureInputStatus {
 }
 
 impl SecureInputStatus {
-    pub(crate) const fn is_secure(self) -> bool {
-        matches!(self, Self::Secure)
+    pub(crate) const fn blocks_text(self) -> bool {
+        !matches!(self, Self::NotSecure)
     }
 }
 
@@ -56,42 +53,60 @@ fn classify_secure_input(
     }
 }
 
-fn uia_is_password() -> Option<bool> {
-    let should_uninit = match unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
-        Ok(()) => true,
-        Err(e) if e.code() == RPC_E_CHANGED_MODE => false,
-        Err(_) => return None,
-    };
-    let _com_guard = CoUninitGuard(should_uninit);
-
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let focused = unsafe { automation.GetFocusedElement() }.ok()?;
-    unsafe { focused.CurrentIsPassword() }
-        .ok()
-        .map(|value| value.as_bool())
+// All COM interfaces stay on the MTA thread and drop before its apartment.
+// Remember identity for same-HWND field changes, never the previous permission.
+struct PasswordProbe {
+    previous: Option<(FocusTarget, IUIAutomationElement)>,
+    client: Option<IUIAutomation>,
+    apartment: CoUninitGuard,
 }
 
-pub(crate) fn focused_hwnd() -> Option<HWND> {
-    let foreground = unsafe { GetForegroundWindow() };
-    if foreground.0.is_null() {
-        return None;
+impl PasswordProbe {
+    fn check(&mut self, target: FocusTarget) -> Option<(bool, bool)> {
+        if !self.apartment.0 || !target.is_current() {
+            return None;
+        }
+        if self.client.is_none() {
+            self.client =
+                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+        }
+        let client = self.client.as_ref()?;
+        let element = unsafe { client.GetFocusedElement() }.ok()?;
+        let password = unsafe { element.CurrentIsPassword() }.ok()?.as_bool();
+        let changed = self.previous.as_ref().is_some_and(|(old, previous)| {
+            *old == target
+                && !unsafe { client.CompareElements(previous, &element) }
+                    .is_ok_and(|same| same.as_bool())
+        });
+        self.previous = (!password).then_some((target, element));
+        Some((password, changed))
     }
+}
 
-    let thread_id = unsafe { GetWindowThreadProcessId(foreground, None) };
-    if thread_id == 0 {
-        return None;
-    }
+type PasswordWorker = BoundedWorker<FocusTarget, Option<(bool, bool)>>;
 
-    let mut info = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetGUIThreadInfo(thread_id, &mut info) }.is_err() || info.hwndFocus.0.is_null() {
-        return None;
-    }
-
-    Some(info.hwndFocus)
+pub(crate) fn password_worker() -> Option<&'static PasswordWorker> {
+    static WORKER: OnceLock<Option<PasswordWorker>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            BoundedWorker::start("password-probe", || {
+                let apartment =
+                    CoUninitGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
+                let client = if apartment.0 {
+                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()
+                } else {
+                    None
+                };
+                let mut probe = PasswordProbe {
+                    previous: None,
+                    client,
+                    apartment,
+                };
+                move |target| probe.check(target)
+            })
+            .ok()
+        })
+        .as_ref()
 }
 
 fn is_supported_edit_control(hwnd: HWND) -> bool {
@@ -119,31 +134,41 @@ pub(crate) fn win32_password_state(hwnd: HWND) -> Option<bool> {
 }
 
 pub(crate) fn detect_current() -> SecureInputStatus {
-    let win32_is_password = focused_hwnd().and_then(win32_password_state);
-    if win32_is_password == Some(true) {
-        return SecureInputStatus::Secure;
+    let Some(target) = FocusTarget::capture() else {
+        return SecureInputStatus::Unknown;
+    };
+    let native = win32_password_state(target.focus_hwnd());
+    // The in-process playground cannot service UIA while waiting on its own UI thread.
+    let uia = if native == Some(true) || target.is_own_native_edit() {
+        None
+    } else {
+        password_worker()
+            .and_then(|worker| worker.request(target, Duration::from_millis(25)))
+            .flatten()
+    };
+    if !target.is_current() {
+        return SecureInputStatus::Unknown;
     }
-
-    classify_secure_input(uia_is_password(), win32_is_password)
+    if uia.is_some_and(|(_, changed)| changed) {
+        crate::input::ring_buffer::clear_secure_input_data();
+    }
+    classify_secure_input(uia.map(|(password, _)| password), native)
 }
 
 pub(crate) fn protect_current_context() -> SecureInputStatus {
     let status = detect_current();
-    if status.is_secure() {
+    if status.blocks_text() {
         crate::input::ring_buffer::clear_secure_input_data();
     }
     status
 }
 
 pub(crate) const fn should_record_input(status: SecureInputStatus) -> bool {
-    !status.is_secure()
+    !status.blocks_text()
 }
 
-pub(crate) const fn blocks_command(
-    status: SecureInputStatus,
-    command: RuntimeCommand,
-) -> bool {
-    status.is_secure()
+pub(crate) const fn blocks_command(status: SecureInputStatus, command: RuntimeCommand) -> bool {
+    status.blocks_text()
         && matches!(
             command,
             RuntimeCommand::AutoconvertLastWord
@@ -221,10 +246,10 @@ mod tests {
     }
 
     #[test]
-    fn journaling_is_blocked_only_for_confirmed_secure_input() {
+    fn journaling_requires_a_known_safe_field() {
         assert!(!should_record_input(SecureInputStatus::Secure));
         assert!(should_record_input(SecureInputStatus::NotSecure));
-        assert!(should_record_input(SecureInputStatus::Unknown));
+        assert!(!should_record_input(SecureInputStatus::Unknown));
     }
 
     #[test]
@@ -253,16 +278,20 @@ mod tests {
     }
 
     #[test]
-    fn non_secure_and_unknown_contexts_preserve_existing_commands() {
-        for status in [SecureInputStatus::NotSecure, SecureInputStatus::Unknown] {
-            assert!(!blocks_command(
-                status,
-                RuntimeCommand::AutoconvertLastWord
-            ));
-            assert!(!blocks_command(
-                status,
-                RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord)
-            ));
-        }
+    fn unknown_fields_only_allow_non_text_commands() {
+        assert!(blocks_command(
+            SecureInputStatus::Unknown,
+            RuntimeCommand::AutoconvertLastWord
+        ));
+        assert!(!blocks_command(
+            SecureInputStatus::Unknown,
+            RuntimeCommand::Hotkey(HotkeyAction::SwitchLayout)
+        ));
+        let status = SecureInputStatus::NotSecure;
+        assert!(!blocks_command(status, RuntimeCommand::AutoconvertLastWord));
+        assert!(!blocks_command(
+            status,
+            RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord)
+        ));
     }
 }

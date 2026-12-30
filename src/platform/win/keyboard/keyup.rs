@@ -204,6 +204,20 @@ mod tests {
     }
 
     #[test]
+    fn releasing_one_side_keeps_the_other_modifier_pressed() {
+        let _guard = test_lock();
+        reset_mods_state();
+        for (left, right) in [(0xA0, 0xA1), (0xA2, 0xA3), (0xA4, 0xA5), (0x5B, 0x5C)] {
+            update_mods_down_press(left);
+            update_mods_down_press(right);
+            update_mods_down_release(left);
+            assert_ne!(mods_now(), 0);
+            update_mods_down_release(right);
+            assert_eq!(mods_now(), 0);
+        }
+    }
+
+    #[test]
     fn modifier_only_last_sequence_advances_on_first_left_alt_release() {
         let _guard = test_lock();
         reset_mods_state();

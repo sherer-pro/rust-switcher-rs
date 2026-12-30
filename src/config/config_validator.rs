@@ -1,13 +1,32 @@
 use std::fmt::Write as _;
 
 use crate::config::{
-    Config,
+    Config, HotkeyChord, HotkeySequence,
     constants::{
         CONVERT_LAST_SEQUENCE, CONVERT_LAST_WORD, CONVERT_SELECTION, PAUSE,
         SMART_CONVERT_LAST_SEQUENCE, SMART_CONVERT_LAST_WORD, SMART_CONVERT_SELECTION,
         SWITCH_LAYOUT,
     },
 };
+
+fn overlap(a: Option<HotkeyChord>, b: Option<HotkeyChord>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.mods == b.mods
+                && a.vk == b.vk
+                && (a.mods_vks == 0 || b.mods_vks == 0 || a.mods_vks == b.mods_vks)
+        }
+        _ => false,
+    }
+}
+
+fn same_gesture(a: &HotkeySequence, b: &HotkeySequence) -> bool {
+    // A fast enough gesture matches both time limits. A zero side mask matches either side.
+    overlap(Some(a.first), Some(b.first))
+        && overlap(a.second, b.second)
+        && overlap(a.third, b.third)
+}
 
 pub fn find_duplicate_hotkey_sequences(config: &Config) -> Option<String> {
     let mut sequences = vec![
@@ -64,7 +83,10 @@ pub fn find_duplicate_hotkey_sequences(config: &Config) -> Option<String> {
                     move |(_j, (name2, seq2_opt))| {
                         seq2_opt
                             .as_ref()
-                            .filter(|seq2| seq1 == *seq2 && !is_allowed_duplicate(name1, name2))
+                            .filter(|seq2| {
+                                same_gesture(seq1, seq2)
+                                    && (seq1 != *seq2 || !is_allowed_duplicate(name1, name2))
+                            })
                             .map(|_| (*name1, *name2))
                     },
                 )

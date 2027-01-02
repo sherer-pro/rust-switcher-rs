@@ -373,11 +373,41 @@ fn single_chord_cannot_be_distinguished_by_max_gap() {
 }
 
 #[test]
-fn different_mods_vks_is_not_duplicate_current_behavior() {
+fn wildcard_and_explicit_side_can_share_a_key_with_distinct_routes() {
     let s1 = seq1_modsvks(MOD_CONTROL.0, 0, u32::from(b'K'));
-    let s2 = seq1_modsvks(MOD_CONTROL.0, 1, u32::from(b'K'));
+    let s2 = seq1_modsvks(MOD_CONTROL.0, crate::config::MODVK_LCTRL, u32::from(b'K'));
 
     assert_ok(mk_cfg(Some(s1), Some(s2), None, None, None));
+}
+
+#[test]
+fn two_explicit_modifier_sides_are_distinct() {
+    let s1 = seq1_modsvks(MOD_CONTROL.0, crate::config::MODVK_LCTRL, u32::from(b'K'));
+    let s2 = seq1_modsvks(MOD_CONTROL.0, crate::config::MODVK_RCTRL, u32::from(b'K'));
+    assert_ok(mk_cfg(Some(s1), Some(s2), None, None, None));
+}
+
+#[test]
+fn single_chord_conflicts_only_when_both_gated_slots_are_active() {
+    for (smart, auto) in [(false, false), (true, false), (false, true), (true, true)] {
+        let cfg = Config {
+            smarter_hotkeys_enabled: smart,
+            autoconvert_feature_enabled: auto,
+            hotkey_pause_sequence: Some(seq1_gap(MOD_CONTROL.0, u32::from(b'K'), 200)),
+            smart_hotkey_convert_last_sequence_sequence: Some(seq1_gap(
+                MOD_CONTROL.0,
+                u32::from(b'K'),
+                400,
+            )),
+            ..Default::default()
+        };
+        if smart && auto {
+            let err = assert_err(cfg);
+            assert!(err.contains(PAUSE) && err.contains(SMART_CONVERT_LAST_SEQUENCE));
+        } else {
+            assert_ok(cfg);
+        }
+    }
 }
 
 #[test]

@@ -46,7 +46,7 @@ fn now_tick_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn main_hwnd() -> Option<HWND> {
+pub(super) fn main_hwnd() -> Option<HWND> {
     let raw = MAIN_HWND.load(Ordering::Relaxed);
     if raw == 0 {
         None
@@ -165,12 +165,6 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         return unsafe { CallNextHookEx(hook, code, wparam, lparam) };
     }
 
-    let secure_status = if is_keydown {
-        super::secure_input::protect_current_context()
-    } else {
-        super::secure_input::SecureInputStatus::Unknown
-    };
-
     let decision = if is_keydown {
         handle_keydown(vk, is_mod)
     } else if is_keyup {
@@ -179,13 +173,14 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         Ok(HookDecision::Pass)
     };
 
-    if is_keydown
-        && matches!(decision.as_ref(), Ok(HookDecision::Pass))
-        && super::secure_input::should_record_input(secure_status)
-    {
-        let typed = input::ring_buffer::record_keydown(kb, vk);
-
-        if typed.is_some()
+    if is_keydown && !is_mod && !matches!(decision.as_ref(), Ok(HookDecision::Swallow)) {
+        input::ring_buffer::advance_revision();
+        let status = super::secure_input::protect_current_context();
+        if status == super::secure_input::SecureInputStatus::Unknown {
+            input::ring_buffer::mark_capture_unavailable();
+        }
+        if super::secure_input::should_record_input(status)
+            && input::ring_buffer::record_keydown(kb, vk).is_some()
             && crate::input::ring_buffer::last_char_triggers_autoconvert()
             && let Some(hwnd) = main_hwnd()
         {
@@ -235,6 +230,7 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 pub(super) fn install(hwnd: HWND) -> windows::core::Result<()> {
     crate::input::ring_buffer::warm_decoder();
     crate::domain::text::multilang::warm();
+    let _ = super::secure_input::password_worker();
     let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0) }?;
     MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     HOOK_HANDLE.store(hook.0 as isize, Ordering::Relaxed);

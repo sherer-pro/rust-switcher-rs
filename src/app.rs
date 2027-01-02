@@ -26,6 +26,7 @@ pub enum RuntimeCommand {
 pub(crate) struct TriggerStamp {
     pub target: Option<crate::domain::text::FocusTarget>,
     pub generation: u64,
+    pub issued: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -34,9 +34,9 @@ journal text, independently of how many chords triggered it.
 | [`src/main.rs`](../src/main.rs) and [`src/main_debug.rs`](../src/main_debug.rs) | Both include [`main_body.rs`](../src/main_body.rs). The `rust-switcher-debug` target requires `debug-binary`. Debug assertions select the instance identifiers, profile directory and hook scope. |
 | [`src/lib.rs`](../src/lib.rs) and [`rust-switcher-core`](../crates/rust-switcher-core/src/lib.rs) | The library exposes `core`, the compatibility mapping path, `ring_buffer` and its `input` alias. The core owns the portable mapping. Each binary compiles its own Windows module tree. |
 | [`win.rs`](../src/platform/win.rs), [`state.rs`](../src/platform/win/state.rs), [`app.rs`](../src/app.rs) | The UI thread owns one main window. An HWND selects its thread-local owner. Short, checked borrows grant access to `AppState`. Reentrant painting reads copied brush handles and theme when available. |
-| [`keyboard.rs`](../src/platform/win/keyboard.rs), [`mouse.rs`](../src/platform/win/mouse.rs), [`secure_input.rs`](../src/platform/win/secure_input.rs) | Low-level hooks classify events, detect confirmed password fields and invalidate stale input. Decoding uses [`layout_decode.rs`](../src/input/layout_decode.rs) and keyboard tables. |
+| [`keyboard.rs`](../src/platform/win/keyboard.rs), [`mouse.rs`](../src/platform/win/mouse.rs), [`secure_input.rs`](../src/platform/win/secure_input.rs) | Low-level hooks classify events, block text in password fields and fields of unknown status and invalidate stale input. Decoding uses [`layout_decode.rs`](../src/input/layout_decode.rs) and keyboard tables. |
 | [`ring_buffer.rs`](../src/input/ring_buffer.rs) and [`input_journal.rs`](../src/input_journal.rs) | The process-local journal owns runs, caret, suffix, capture validity, foreground snapshots and the physical edit counter. The binary adapter exposes operations to conversion code. |
-| [`runtime.rs`](../src/platform/win/runtime.rs) | The window serializes commands. One successful wake or an active handler owns pending work. External providers and input delivery run outside the window-state borrow. |
+| [`runtime.rs`](../src/platform/win/runtime.rs) and [`intent.rs`](../src/platform/win/intent.rs) | The window dispatches queued commands. A single worker handles external conversions. Providers and input delivery run outside the window-state borrow. |
 | [`multilang.rs`](../src/domain/text/multilang.rs), [`ranking.rs`](../src/domain/text/ranking.rs), [`model_cache.rs`](../src/domain/text/model_cache.rs) | Workers return candidate plans and load local language evidence. The caller decides whether the result still belongs to the field. |
 | [`convert.rs`](../src/domain/text/convert.rs), [`last_word.rs`](../src/domain/text/last_word.rs), [`conversion/input.rs`](../src/conversion/input.rs) | Selection and journal commands prepare separate payloads. The input adapter builds the batch and checks delivery. The journal owner decides whether to commit or restore. |
 
@@ -82,8 +82,8 @@ disabled_sequences = ["hotkey_convert_last_sequence_sequence"]
 - A missing file gets a complete default profile. Creation never replaces a
   concurrent winner. The reader loads the winning file. A missing key in an
   existing legacy profile follows its own Serde default.
-- `delay_ms` is retained for compatibility. Conversion uses the fixed
-  `CONVERSION_DELAY_MS` of 100 ms. Apply writes this value. New profiles use
+- `delay_ms` is retained for compatibility. Apply writes the legacy value
+  of 100. Conversion ignores this setting and has no fixed sleep. New profiles use
   `start_minimized = false`, `theme_dark = false`, `smarter_hotkeys_enabled = false`
   and `autoconvert_feature_enabled = true`. AutoConvert starts paused.
 - The five manual and toggle slots have legacy `hotkey_*` values with `mods` and
@@ -125,7 +125,7 @@ side-specific modifiers and shorter applicable gaps. The slot order resolves
 ties. `mods_vks = 0` accepts either side. Releasing one side keeps an aggregate
 modifier set while the other side is down. Single chords ignore the gap for
 equality. Only a viable longer prefix delays dispatch, for at most 325 ms.
-Timer failure cancels the pending gesture. An old timer cannot prematurely
+An unbound key or a timer failure cancels the pending gesture. An old timer cannot prematurely
 finish a newer gesture.
 
 [`hotkeys.rs`](../src/input/hotkeys.rs) uses `RegisterHotKey` for legacy slots
@@ -137,11 +137,20 @@ Saving the file and acquiring an OS shortcut are separate operations.
 A gesture keeps the foreground window, focused control, thread, process and
 physical edit generation. The first available event for a system shortcut
 is `WM_HOTKEY`. Hook gestures and delimiter events enqueue directly. One
-`WM_APP_RUN_RUNTIME_COMMAND` runs one item in FIFO order. Failure to post
-cancels the unsignalled queue. A new gesture can schedule a fresh wake.
-A field change, missing target or intervening physical edit cancels text
-work. Programmatic journal updates let Word followed by Sequence use the
-same field. A late worker result cannot send input on its own.
+`WM_APP_RUN_RUNTIME_COMMAND` dispatches one item in FIFO order. Failure to
+post cancels the unsignalled queue. A new gesture can schedule a fresh wake.
+The UI queue and external conversion queue each accept eight pending items.
+A full queue rejects the new command. Pause and the built-in Edit stay on the
+UI thread. The external worker waits up to 150 ms for modifiers to be released.
+The built-in Edit cancels immediately if a modifier is still held.
+
+The 800 ms lifetime for a conversion starts at recognition, including any
+prefix wait. The first chord still determines its target and edit generation.
+A new edit, missing or different field, Apply or session lock cancels pending
+text work. Pausing also cancels outstanding automatic conversions. Each
+conversion edits a private journal copy. Publication requires the same field
+and generation. A Word command followed by Sequence can use the updated
+journal without a physical edit. A late worker result cannot send input on its own.
 
 ### Selection and shared gestures
 
@@ -160,11 +169,13 @@ results and stops fallback. A selection that was found but cannot be converted
 also stops fallback.
 
 A shared shortcut tries Selection, then Last Word, then Switch Layout, skipping
-unbound actions. Smart Selection can share with Smart Last Word. A confirmed
-password field clears the active journal, cached text and decoder composition.
-It suppresses text commands. Even a shared Switch Layout goes directly to the
-layout request. Pause remains available. `Unknown` retains the existing
-best-effort detection policy. See [privacy limits](../PRIVACY.md).
+unbound actions. Smart Selection can share with Smart Last Word.
+The password check uses the native password style and a separate UI Automation
+worker with a 25 ms request budget. A positive native style bypasses the worker.
+A confirmed password field or an `Unknown` result clears the active journal,
+cached text and decoder composition. Both block text commands. Even a shared
+Switch Layout goes directly to the layout request. Pause remains available.
+See [privacy limits](../PRIVACY.md).
 
 ### Journal and planning
 
@@ -172,14 +183,19 @@ The journal holds up to 4,096 characters. A dropped prefix, pending dead key
 or missed input can prevent a replacement. A continuous focus identity
 tolerates caret movement. Returning after a gap requires the cached field and
 caret signature within the two-minute cache lifetime. An edit with unknown
-focus invalidates potentially affected snapshots. Mouse clicks and scrolling
-invalidate the active journal.
+focus invalidates potentially affected snapshots. The cache holds up to eight
+inactive journals. A timer checks expiry every 15 seconds. Two minutes of idle
+time, mouse clicks, scrolling and a session lock notification clear the active
+and cached journals. Windows may delay or fail to deliver a notification.
+After a missed key, capture resumes at a known physical word boundary.
 
 [`layout_list.rs`](../src/platform/win/layout_list.rs) reads HKLs in Windows
 order. [`layouts.rs`](../src/platform/win/layouts.rs) filters null handles,
 legacy IMEs and duplicates for conversion. The decoder applies its own
 preparation policy. Switch Layout cycles the raw order and posts
-`WM_INPUTLANGCHANGEREQUEST` to the captured foreground window.
+`WM_INPUTLANGCHANGEREQUEST` to the captured focus control. For external
+controls the worker checks the input thread's layout for up to 50 ms.
+An unconfirmed change never causes another text replacement.
 
 | Policy | Decision |
 | --- | --- |
@@ -202,14 +218,16 @@ See [keyboard language support](../README.md#keyboard-languages).
 
 ### Delivery and recovery
 
-After the conversion delay the command checks its target before using journal
-data. The input boundary checks again before `SendInput`. Replacement and
+The command checks its target before using journal data. Immediately before
+`SendInput` it reserves the affected history so that a racing keystroke cannot
+extend the old suffix. A rejected batch releases this reservation. Replacement and
 selection restoration use one batch. Own injected events bypass the hook.
 A rejected or cancelled journal edit can restore the original payload only
 while it still belongs to the same target. A short write invalidates the
 affected history and never retries the replacement. If Shift-down was
 accepted without its release, a separate key-up is attempted. A complete
-journal batch commits runs once before requesting layout activation.
+journal batch updates the private copy once before requesting layout activation.
+A lost publication discards only the history still owned by that delivery.
 Acceptance of events cannot confirm the final text, caret or HKL in the
 receiving application. Focus can still change after the last check.
 
@@ -218,7 +236,9 @@ receiving application. Focus can still change after the last check.
 Single click toggles visibility after a short timer. Double click toggles
 AutoConvert when enabled. The context menu also offers theme and Exit.
 The window owns one snapshot of icon and tooltip. Resource 2 indicates
-active conversion. Resource 1 indicates pause or a disabled feature.
+active conversion. Resource 1 indicates pause or a disabled feature. The
+tooltip includes the last command outcome, elapsed time and session counters
+without field names or typed text.
 A balloon updates notification fields without assigning an icon. If the
 Shell rejects that update, the owner can restore the current snapshot before
 one retry. Destruction removes the snapshot and the icon.

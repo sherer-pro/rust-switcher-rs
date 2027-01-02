@@ -10,28 +10,22 @@ struct Job {
     n: Notification,
 }
 
-static TX: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
-
-fn sender() -> Option<&'static mpsc::Sender<Job>> {
-    if TX.get().is_some() {
-        return TX.get();
-    }
-
-    let (tx, rx) = mpsc::channel::<Job>();
-    if TX.set(tx).is_err() {
-        return TX.get();
-    }
-
-    let _ = std::thread::Builder::new()
-        .name("rust-switcher-notify-worker".to_owned())
-        .spawn(move || {
-            while let Ok(job) = rx.recv() {
-                let hwnd = hwnd_from_value(job.hwnd_value);
-                present_one(hwnd, &job.n);
-            }
-        });
-
-    TX.get()
+fn sender() -> Option<&'static mpsc::SyncSender<Job>> {
+    static TX: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(32);
+        std::thread::Builder::new()
+            .name("rust-switcher-notify-worker".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let hwnd = hwnd_from_value(job.hwnd_value);
+                    present_one(hwnd, &job.n);
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+    .as_ref()
 }
 
 fn hwnd_to_value(hwnd: HWND) -> isize {
@@ -55,14 +49,20 @@ fn present_one(hwnd: HWND, n: &Notification) {
 }
 
 pub(super) fn on_wm_app_notify(hwnd: HWND) {
-    let Some(tx) = sender() else {
-        return;
-    };
-
+    let tx = sender();
     let hwnd_value = hwnd_to_value(hwnd);
-
     for n in super::drain_for_worker() {
-        let _ = tx.send(Job { hwnd_value, n });
+        let job = Job { hwnd_value, n };
+        if let Some(tx) = tx {
+            if let Err(error) = tx.try_send(job) {
+                tracing::warn!("notification queue unavailable");
+                if let mpsc::TrySendError::Disconnected(job) = error {
+                    present_one(hwnd, &job.n);
+                }
+            }
+        } else {
+            present_one(hwnd, &job.n);
+        }
     }
 
     super::repost_if_needed(hwnd);

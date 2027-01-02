@@ -2,6 +2,7 @@
 use std::sync::MutexGuard;
 #[cfg(windows)]
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -44,6 +45,15 @@ pub(crate) fn physical_edit_generation() -> u64 {
     PHYSICAL_EDIT_GENERATION.load(Ordering::Acquire)
 }
 
+/// Invalidate queued commands before a potentially slow provider call.
+/// Serialize generation changes with the worker's final comparison and commit.
+#[cfg(windows)]
+pub fn advance_revision() {
+    with_live_journal(|_| {
+        PHYSICAL_EDIT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    });
+}
+
 const DEFAULT_CAPACITY_CHARS: usize = 4096;
 #[cfg(windows)]
 static JOURNAL_CACHE: OnceLock<Mutex<HashMap<FocusCacheKey, CachedJournal>>> = OnceLock::new();
@@ -53,6 +63,10 @@ static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[cfg(windows)]
 const FOREGROUND_CACHE_TTL_MS: u64 = 2 * 60 * 1000;
+#[cfg(windows)]
+const MAX_CACHED_FIELDS: usize = 8;
+#[cfg(windows)]
+static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
 fn allow_injected_input_for_e2e() -> bool {
@@ -71,7 +85,126 @@ pub fn test_guard() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+// The hook always updates the live journal. Only conversion operations
+// on the worker thread read and edit this private copy.
+#[cfg(windows)]
+struct Snapshot {
+    generation: u64,
+    journal: InputJournal,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static SNAPSHOT: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
+}
+
+#[cfg(windows)]
+fn snapshot_generation() -> Option<u64> {
+    SNAPSHOT.with_borrow(|slot| slot.as_ref().map(|snapshot| snapshot.generation))
+}
+
+/// Reserve the original suffix only for the brief interval around SendInput.
+/// A new key may arrive before the worker publishes the replacement. It must
+/// not extend the pre-conversion text or park it for another focus.
+#[cfg(windows)]
+pub fn begin_delivery() -> bool {
+    let Some(expected) = snapshot_generation() else {
+        return false;
+    };
+    with_live_journal(|live| {
+        if physical_edit_generation() != expected || live.extracted.is_some() {
+            return false;
+        }
+        live.extracted = Some(expected);
+        true
+    })
+}
+
+#[cfg(windows)]
+pub fn reject_delivery() {
+    if let Some(expected) = snapshot_generation() {
+        with_live_journal(|live| {
+            if live.extracted == Some(expected) {
+                live.extracted = None;
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+pub fn with_conversion_snapshot(expected: u64, execute: impl FnOnce() -> bool) -> bool {
+    if snapshot_generation().is_some() {
+        return false;
+    }
+    let Some(journal) = with_live_journal(|live| {
+        if expire_if_idle(live, unsafe { GetTickCount64() })
+            || physical_edit_generation() != expected
+            || live.extracted.is_some()
+        {
+            return None;
+        }
+        if live.last_fg_hwnd != 0 {
+            live.invalidate_if_foreground_changed();
+        }
+        Some(live.clone())
+    }) else {
+        return false;
+    };
+
+    // Do not hold the journal lock while a provider, model or editor runs.
+    struct Reset(u64);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SNAPSHOT.take();
+            with_live_journal(|live| {
+                // Publication replaces the marker. Only an interrupted delivery
+                // still owns it, and it can never discard a newer field.
+                if live.extracted == Some(self.0) {
+                    live.lose_capture();
+                }
+            });
+        }
+    }
+    let _reset = Reset(expected);
+    SNAPSHOT.set(Some(Snapshot {
+        generation: expected,
+        journal,
+    }));
+    if !execute() {
+        return false;
+    }
+    let Some(snapshot) = SNAPSHOT.take() else {
+        return false;
+    };
+    with_live_journal(|live| {
+        if physical_edit_generation() != expected
+            || live.last_focus_key != snapshot.journal.last_focus_key
+            || snapshot.journal.extracted.is_some()
+        {
+            return false;
+        }
+        *live = snapshot.journal;
+        true
+    })
+}
+
 fn with_journal_mut<R>(f: impl FnOnce(&mut InputJournal) -> R) -> R {
+    #[cfg(windows)]
+    if snapshot_generation().is_some() {
+        return SNAPSHOT.with_borrow_mut(|slot| match slot {
+            Some(snapshot) => {
+                if physical_edit_generation() != snapshot.generation {
+                    snapshot.journal.clear();
+                }
+                f(&mut snapshot.journal)
+            }
+            None => unreachable!("snapshot belongs to the calling thread"),
+        });
+    }
+    with_live_journal(f)
+}
+
+fn with_live_journal<R>(f: impl FnOnce(&mut InputJournal) -> R) -> R {
     let mut guard = match journal().lock() {
         Ok(g) => g,
         Err(poison) => {
@@ -108,15 +241,7 @@ fn prune_stale_foreground_cache(cache: &mut HashMap<FocusCacheKey, CachedJournal
 
 #[cfg(any(test, windows))]
 fn with_journal<R>(f: impl FnOnce(&InputJournal) -> R) -> R {
-    let guard = match journal().lock() {
-        Ok(g) => g,
-        Err(poison) => {
-            #[cfg(debug_assertions)]
-            tracing::warn!("input journal mutex was poisoned; continuing with inner value");
-            poison.into_inner()
-        }
-    };
-    f(&guard)
+    with_journal_mut(|journal| f(journal))
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -292,7 +417,16 @@ impl InputJournal {
 
     #[cfg(any(test, windows))]
     fn push_text_internal(&mut self, text: &str, layout: LayoutTag, origin: RunOrigin) {
-        if text.is_empty() || self.capture_unavailable {
+        if self.capture_unavailable {
+            // A physical boundary identifies the next complete word. The
+            // earlier phrase still has an unknown prefix.
+            if origin != RunOrigin::Physical || !text.starts_with(char::is_whitespace) {
+                return;
+            }
+            self.clear();
+            self.prefix_truncated = true;
+        }
+        if text.is_empty() {
             return;
         }
 
@@ -525,6 +659,14 @@ impl InputJournal {
         with_journal_cache_mut(|cache| {
             prune_stale_foreground_cache(cache, now_ms);
 
+            // Remove the destination first: it may be the oldest of eight
+            // entries, yet is still eligible for exact-key restoration.
+            let cached = key.and_then(|key| {
+                let cached = cache.remove(&key);
+                // Remove earlier caret positions of the newly active field.
+                cache.retain(|old, _| !same_focus_identity(*old, key));
+                cached
+            });
             // Never cache just the prefix left by an interrupted extraction.
             if self.extracted.is_none()
                 && self.last_fg_hwnd != 0
@@ -539,18 +681,21 @@ impl InputJournal {
                 );
             }
 
-            if let Some(key) = key {
-                let cached = cache.remove(&key);
-                // Once the field is active, a stale snapshot at a different
-                // caret must never be restored by a subsequent focus change.
-                cache.retain(|old, _| !same_focus_identity(*old, key));
-                if let Some(cached) = cached
-                    && !unknown_window_input
-                {
-                    *self = cached.journal;
-                    self.enforce_cap_chars();
-                    return;
-                }
+            if cache.len() > MAX_CACHED_FIELDS
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.updated_ms)
+                    .map(|(key, _)| *key)
+            {
+                cache.remove(&oldest);
+            }
+
+            if let Some(cached) = cached
+                && !unknown_window_input
+            {
+                *self = cached.journal;
+                self.enforce_cap_chars();
+                return;
             }
 
             self.clear();
@@ -574,14 +719,11 @@ impl InputJournal {
 
     #[cfg(any(test, windows))]
     fn chars_before_caret_rev(&self) -> impl Iterator<Item = char> + '_ {
-        let prefix_len = self.total_chars.saturating_sub(self.caret_from_end);
         self.runs
             .iter()
-            .flat_map(|run| run.text.chars())
-            .take(prefix_len)
-            .collect::<Vec<_>>()
-            .into_iter()
             .rev()
+            .flat_map(|run| run.text.chars().rev())
+            .skip(self.caret_from_end)
     }
 
     fn take_last_layout_run_with_suffix(&mut self) -> Option<(InputRun, Vec<InputRun>)> {
@@ -999,14 +1141,18 @@ fn decode_typed_text(kb: &KBDLLHOOKSTRUCT, vk: VIRTUAL_KEY) -> Option<DecodedTex
         return None;
     }
 
-    let tid = unsafe { GetWindowThreadProcessId(fg, None) };
-    let hkl = unsafe { GetKeyboardLayout(tid) };
-    let layout = layout_tag_from_hkl(hkl);
-
     let Some(focus) = current_focus_cache_key(fg) else {
         mark_capture_unavailable();
         return None;
     };
+    let owner = windows::Win32::Foundation::HWND(focus.focus_hwnd as *mut _);
+    let tid = unsafe { GetWindowThreadProcessId(owner, None) };
+    if tid == 0 {
+        mark_capture_unavailable();
+        return None;
+    }
+    let hkl = unsafe { GetKeyboardLayout(tid) };
+    let layout = layout_tag_from_hkl(hkl);
 
     let mut state = [0u8; 256];
     if unsafe { GetKeyboardState(&mut state) }.is_err() {
@@ -1031,7 +1177,7 @@ fn decode_typed_text(kb: &KBDLLHOOKSTRUCT, vk: VIRTUAL_KEY) -> Option<DecodedTex
         hkl.0 as usize,
         (focus.foreground_hwnd as usize, focus.focus_hwnd as usize),
     );
-    if !with_journal_mut(|journal| {
+    if !with_live_journal(|journal| {
         journal.invalidate_if_foreground_changed();
         journal.accept_decoded_focus(focus)
     }) {
@@ -1054,7 +1200,7 @@ fn capture_decode_result(
                 invalidate();
                 return None;
             }
-            with_journal_mut(|journal| journal.pending_dead_key = false);
+            with_live_journal(|journal| journal.pending_dead_key = false);
             Some(DecodedText {
                 text,
                 layout,
@@ -1062,7 +1208,7 @@ fn capture_decode_result(
             })
         }
         layout_decode::DecodeResult::PendingDeadKey => {
-            with_journal_mut(|journal| journal.pending_dead_key = true);
+            with_live_journal(|journal| journal.pending_dead_key = true);
             None
         }
         layout_decode::DecodeResult::NoText => {
@@ -1084,8 +1230,8 @@ fn capture_decode_result(
 }
 
 #[cfg(windows)]
-fn mark_capture_unavailable() {
-    with_journal_mut(InputJournal::lose_capture);
+pub fn mark_capture_unavailable() {
+    with_live_journal(InputJournal::lose_capture);
 }
 
 #[cfg(windows)]
@@ -1101,16 +1247,20 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
     }
     // Advance before decoding, including the paths that cannot decode a key,
     // navigation, edits and shortcuts. Modifier taps do not change the text.
-    let generation = PHYSICAL_EDIT_GENERATION
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1);
-    with_journal_mut(|j| {
+    let generation = with_live_journal(|j| {
+        let now = unsafe { GetTickCount64() };
+        expire_if_idle(j, now);
+        LAST_INPUT.store(now, Ordering::Relaxed);
+        let generation = PHYSICAL_EDIT_GENERATION
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         j.invalidate_if_foreground_changed();
         if j.extracted.is_some() {
             // The input is in the same field, but its previous suffix is
             // unknown until a boundary. Do not append it to the old prefix.
             j.lose_capture();
         }
+        generation
     });
 
     enum JournalAction {
@@ -1172,7 +1322,7 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
         });
     }
 
-    with_journal_mut(|j| {
+    with_live_journal(|j| {
         if physical_edit_generation() != generation {
             output = None;
             return;
@@ -1232,11 +1382,20 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
 }
 
 fn extract<T>(take: impl FnOnce(&mut InputJournal) -> Option<T>) -> Option<T> {
+    #[cfg(windows)]
+    let snapshot = snapshot_generation();
     with_journal_mut(|j| {
         #[cfg(windows)]
-        if j.last_fg_hwnd != 0 {
-            j.invalidate_if_foreground_changed();
-            j.last_focus_key?;
+        {
+            if snapshot.is_some_and(|generation| generation != physical_edit_generation()) {
+                return None;
+            }
+            if j.last_fg_hwnd != 0 {
+                if snapshot.is_none() {
+                    j.invalidate_if_foreground_changed();
+                }
+                j.last_focus_key?;
+            }
         }
         if j.pending_dead_key || j.capture_unavailable {
             return None;
@@ -1244,7 +1403,7 @@ fn extract<T>(take: impl FnOnce(&mut InputJournal) -> Option<T>) -> Option<T> {
         let payload = take(j)?;
         #[cfg(windows)]
         {
-            j.extracted = Some(physical_edit_generation());
+            j.extracted = Some(snapshot.unwrap_or_else(physical_edit_generation));
         }
         Some(payload)
     })
@@ -1318,35 +1477,60 @@ pub fn invalidate() {
     let _ = finish_extraction(None, false);
 }
 
-/// A lost owner can neither restore the extracted text nor discard a newer
-/// field. Only an unconditional invalidation is allowed to bypass ownership.
+/// A lost owner can neither restore extracted runs nor discard a newer field.
+/// In a worker, a partial send must invalidate the original *live* journal too.
 #[cfg(any(test, windows))]
 pub(crate) fn finish_extraction(owner: Option<u64>, keep: bool) -> bool {
-    with_journal_mut(|j| {
-        #[cfg(windows)]
-        {
-            if let Some(generation) = owner {
-                if j.extracted != Some(generation) || physical_edit_generation() != generation {
-                    return false;
-                }
-                if keep {
-                    j.extracted = None;
-                    return true;
-                }
+    #[cfg(windows)]
+    if let Some(expected) = snapshot_generation() {
+        let valid = with_journal_mut(|snapshot| {
+            if physical_edit_generation() != expected
+                || owner
+                    .is_some_and(|generation| generation != expected || snapshot.extracted != owner)
+            {
+                return false;
             }
-            PHYSICAL_EDIT_GENERATION.fetch_add(1, Ordering::AcqRel);
-            layout_decode::reset();
+            snapshot.extracted = None;
+            true
+        });
+        if !valid || keep {
+            return valid;
+        }
+        with_live_journal(|live| {
+            if physical_edit_generation() == expected {
+                invalidate_live(live);
+            }
+        });
+        return false;
+    }
+    with_live_journal(|j| {
+        #[cfg(windows)]
+        if let Some(generation) = owner {
+            if j.extracted != Some(generation) || physical_edit_generation() != generation {
+                return false;
+            }
+            if keep {
+                j.extracted = None;
+                return true;
+            }
         }
         #[cfg(not(windows))]
         let _ = (owner, keep);
-        j.clear();
-        #[cfg(windows)]
-        {
-            j.last_fg_hwnd = 0;
-            j.last_focus_key = None;
-        }
+        invalidate_live(j);
         false
     })
+}
+
+#[cfg(any(test, windows))]
+fn invalidate_live(j: &mut InputJournal) {
+    j.clear();
+    #[cfg(windows)]
+    {
+        PHYSICAL_EDIT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        layout_decode::reset();
+        j.last_fg_hwnd = 0;
+        j.last_focus_key = None;
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1357,9 +1541,45 @@ pub fn clear_foreground_cache_for_test() {
 /// Clear all retained text and decoder composition when a secure field is detected.
 #[cfg(any(test, windows))]
 pub fn clear_secure_input_data() {
-    invalidate();
+    with_live_journal(clear_live_and_cached);
     #[cfg(windows)]
-    with_journal_cache_mut(HashMap::clear);
+    if snapshot_generation().is_some() {
+        with_journal_mut(InputJournal::clear);
+    }
+}
+
+#[cfg(any(test, windows))]
+fn clear_live_and_cached(live: &mut InputJournal) {
+    invalidate_live(live);
+    #[cfg(windows)]
+    {
+        LAST_INPUT.store(0, Ordering::Relaxed);
+        with_journal_cache_mut(HashMap::clear);
+    }
+}
+
+#[cfg(windows)]
+fn expire_if_idle(live: &mut InputJournal, now: u64) -> bool {
+    let last = LAST_INPUT.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) >= FOREGROUND_CACHE_TTL_MS {
+        clear_live_and_cached(live);
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn expire_idle_at(now: u64) {
+    with_live_journal(|live| {
+        if !expire_if_idle(live, now) {
+            with_journal_cache_mut(|cache| prune_stale_foreground_cache(cache, now));
+        }
+    });
+}
+
+#[cfg(windows)]
+pub fn expire_idle_input() {
+    expire_idle_at(unsafe { GetTickCount64() });
 }
 
 #[cfg(all(test, windows))]
@@ -2324,6 +2544,225 @@ mod tests {
             journal.push_text_internal("e", LayoutTag::En, RunOrigin::Physical);
             assert!(journal.runs.is_empty());
         });
+    }
+
+    #[test]
+    fn snapshot_preserves_generation_across_word_and_sequence_commits() {
+        let _guard = foreground_fixture();
+        clear_secure_input_data();
+        push_text("first word ");
+        let expected = physical_edit_generation();
+        assert!(with_conversion_snapshot(expected, || {
+            let (word, suffix) = take_last_layout_run_with_suffix().unwrap();
+            assert_eq!(word.text, "word");
+            assert!(begin_delivery());
+            assert!(finish_extraction(Some(expected), true));
+            push_text("converted");
+            push_runs(suffix);
+            mark_last_token_autoconverted();
+            assert!(last_token_autoconverted());
+            assert!(!with_live_journal(|live| live.last_token_autoconverted));
+            true
+        }));
+        assert_eq!(physical_edit_generation(), expected);
+        assert!(last_token_autoconverted());
+        assert!(with_conversion_snapshot(expected, || {
+            let (phrase, suffix) = take_last_sequence_with_suffix().unwrap();
+            assert_eq!(
+                phrase
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>(),
+                "first converted"
+            );
+            assert_eq!(suffix[0].text, " ");
+            assert!(finish_extraction(Some(expected), true));
+            push_text("done ");
+            true
+        }));
+        assert_eq!(physical_edit_generation(), expected);
+        assert_eq!(runs_snapshot()[0].text, "done");
+    }
+
+    #[test]
+    fn only_a_submitted_unpublished_edit_loses_the_original_suffix() {
+        let _guard = foreground_fixture();
+        clear_secure_input_data();
+        push_text("before");
+        let expected = physical_edit_generation();
+        assert!(!with_conversion_snapshot(expected, || {
+            assert!(begin_delivery());
+            reject_delivery();
+            false
+        }));
+        assert_eq!(runs_snapshot()[0].text, "before");
+        assert!(!with_conversion_snapshot(expected, || {
+            assert!(begin_delivery());
+            advance_revision();
+            false
+        }));
+        assert!(runs_snapshot().is_empty());
+        assert!(with_live_journal(|live| live.capture_unavailable));
+        clear_secure_input_data();
+    }
+
+    #[test]
+    fn a_new_field_survives_interrupted_delivery_without_caching_the_old_suffix() {
+        let _guard = foreground_fixture();
+        clear_secure_input_data();
+        push_text("before");
+        let expected = physical_edit_generation();
+        assert!(!with_conversion_snapshot(expected, || {
+            assert!(begin_delivery());
+            advance_revision();
+            with_live_journal(|live| {
+                live.clear();
+                live.push_text_internal("new", LayoutTag::En, RunOrigin::Physical);
+            });
+            false
+        }));
+        assert_eq!(runs_snapshot()[0].text, "new");
+        clear_secure_input_data();
+    }
+
+    #[test]
+    fn background_extraction_cannot_replace_or_discard_new_input() {
+        let _guard = foreground_fixture();
+        for keep in [false, true] {
+            clear_secure_input_data();
+            push_text("before");
+            let expected = physical_edit_generation();
+            assert!(!with_conversion_snapshot(expected, || {
+                let _ = take_last_layout_run_with_suffix().unwrap();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        advance_revision();
+                        with_live_journal(|live| {
+                            live.push_text_internal("x", LayoutTag::En, RunOrigin::Physical);
+                        });
+                    });
+                });
+                assert_ne!(physical_edit_generation(), expected);
+                assert!(!finish_extraction(Some(expected), keep));
+                // A stale selection write also must not invalidate the new user input.
+                invalidate();
+                push_text("late");
+                true
+            }));
+            assert_eq!(
+                runs_snapshot()
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>(),
+                "beforex"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_abandoned_extraction_and_partial_input_discards_live_runs() {
+        let _guard = foreground_fixture();
+        clear_secure_input_data();
+        push_text("prefix word ");
+        let expected = physical_edit_generation();
+        assert!(!with_conversion_snapshot(expected, || {
+            let _ = take_last_layout_run_with_suffix().unwrap();
+            true
+        }));
+        assert_eq!(physical_edit_generation(), expected);
+        assert!(!with_conversion_snapshot(expected, || {
+            let (word, _) = take_last_layout_run_with_suffix().unwrap();
+            assert_eq!(word.text, "word");
+            assert!(!finish_extraction(Some(expected), false));
+            true
+        }));
+        assert_ne!(physical_edit_generation(), expected);
+        assert!(runs_snapshot().is_empty());
+    }
+
+    #[test]
+    fn secure_clear_revokes_snapshots_on_the_worker_and_live_threads() {
+        let _guard = foreground_fixture();
+        for from_worker in [true, false] {
+            clear_secure_input_data();
+            push_text("private");
+            let expected = physical_edit_generation();
+            assert!(!with_conversion_snapshot(expected, || {
+                if from_worker {
+                    clear_secure_input_data();
+                } else {
+                    std::thread::scope(|scope| {
+                        scope.spawn(clear_secure_input_data);
+                    });
+                }
+                assert!(take_last_layout_run_with_suffix().is_none());
+                assert!(runs_snapshot().is_empty());
+                push_text("stale");
+                true
+            }));
+            assert!(runs_snapshot().is_empty());
+            assert!(!with_conversion_snapshot(expected, || panic!(
+                "stale command"
+            )));
+        }
+    }
+
+    #[test]
+    fn idle_expiry_prunes_old_fields_then_revokes_live_data_only_once() {
+        let _guard = foreground_fixture();
+        test_switch_foreground(1001, 100);
+        push_text("old");
+        test_switch_foreground(1002, 200);
+        push_text("recent");
+        test_switch_foreground(1003, 300);
+        push_text("active");
+        LAST_INPUT.store(300, Ordering::Relaxed);
+        let generation = physical_edit_generation();
+        expire_idle_at(299 + FOREGROUND_CACHE_TTL_MS);
+        assert_eq!(runs_snapshot()[0].text, "active");
+        assert_eq!(with_journal_cache_mut(|cache| cache.len()), 1);
+        assert_eq!(physical_edit_generation(), generation);
+        expire_idle_at(300 + FOREGROUND_CACHE_TTL_MS);
+        assert!(runs_snapshot().is_empty());
+        assert!(with_journal_cache_mut(|cache| cache.is_empty()));
+        let cleared = physical_edit_generation();
+        assert_ne!(cleared, generation);
+        expire_idle_at(301 + FOREGROUND_CACHE_TTL_MS);
+        assert_eq!(physical_edit_generation(), cleared);
+        assert!(with_conversion_snapshot(cleared, || {
+            assert!(runs_snapshot().is_empty());
+            true
+        }));
+    }
+
+    #[test]
+    fn foreground_cache_keeps_only_eight_inactive_fields_and_can_resume_the_oldest() {
+        let _guard = foreground_fixture();
+        for id in 1..=9 {
+            test_switch_foreground(id, id as u64);
+            push_text(&id.to_string());
+        }
+        assert_eq!(with_journal_cache_mut(|cache| cache.len()), 8);
+        test_switch_foreground(1, 10);
+        assert_eq!(runs_snapshot()[0].text, "1");
+        test_switch_foreground(10, 11);
+        assert_eq!(with_journal_cache_mut(|cache| cache.len()), 8);
+        test_switch_foreground(2, 12);
+        assert!(runs_snapshot().is_empty());
+    }
+
+    #[test]
+    fn physical_boundary_recovers_word_but_not_incomplete_phrase() {
+        let mut journal = InputJournal::new(64);
+        journal.capture_unavailable = true;
+        for text in ["suffix", " ", "complete"] {
+            journal.push_text_internal(text, LayoutTag::En, RunOrigin::Physical);
+        }
+        assert!(journal.take_last_sequence_with_suffix().is_none());
+        let (word, _) = journal
+            .take_last_layout_run_with_suffix()
+            .expect("known complete word");
+        assert_eq!(word.text, "complete");
     }
 
     #[test]

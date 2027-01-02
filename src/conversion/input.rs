@@ -116,11 +116,33 @@ impl Batch {
     }
 
     fn send(&self, target_is_current: impl FnOnce() -> bool) -> Delivery {
-        self.submit(
-            target_is_current,
-            || crate::platform::win::secure_input::protect_current_context().is_secure(),
+        use crate::{
+            input::ring_buffer,
+            platform::win::{intent, secure_input},
+        };
+        if !intent::is_current() {
+            return Delivery::Cancelled;
+        }
+        let delivery = self.submit(
+            || {
+                target_is_current()
+                    && intent::modifiers_released()
+                    && intent::is_current()
+                    && ring_buffer::begin_delivery()
+            },
+            || secure_input::protect_current_context().blocks_text(),
             |inputs, size| unsafe { SendInput(inputs, size) as usize },
-        )
+        );
+        match delivery {
+            Delivery::Complete => intent::submitted(),
+            Delivery::Rejected => {
+                ring_buffer::reject_delivery();
+                intent::note("Input rejected");
+            }
+            Delivery::Partial => intent::note("Partial input"),
+            Delivery::Cancelled => {}
+        }
+        delivery
     }
 }
 

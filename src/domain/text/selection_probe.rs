@@ -15,14 +15,17 @@ use windows::{
             },
             Controls::EM_GETSEL,
             WindowsAndMessaging::{
-                GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+                GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
                 GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
                 WM_GETTEXT, WM_GETTEXTLENGTH,
             },
         },
     },
 };
-use crate::utils::bounded_worker::BoundedWorker;
+use crate::{
+    platform::win::secure_input::is_supported_edit_control as is_native_edit,
+    utils::bounded_worker::BoundedWorker,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 const MESSAGE_TIMEOUT_MS: u32 = 50;
@@ -64,13 +67,19 @@ impl FocusTarget {
         })
     }
 
-    pub(crate) fn is_current(self) -> bool { Self::capture() == Some(self) }
+    pub(crate) fn is_current(self) -> bool {
+        Self::capture() == Some(self)
+    }
 
-    pub(super) fn foreground_hwnd(self) -> HWND { HWND(self.foreground as *mut _) }
+    pub(crate) fn focus_hwnd(self) -> HWND {
+        HWND(self.focus as *mut _)
+    }
 
-    fn focus_hwnd(self) -> HWND { HWND(self.focus as *mut _) }
+    pub(crate) fn thread_id(self) -> u32 {
+        self.thread
+    }
 
-    fn is_own_native_edit(self) -> bool {
+    pub(crate) fn is_own_native_edit(self) -> bool {
         self.process == unsafe { GetCurrentProcessId() }
             && self.thread == unsafe { GetCurrentThreadId() }
             && is_native_edit(self.focus_hwnd())
@@ -92,10 +101,12 @@ pub(super) struct CapturedSelection {
 }
 
 impl CapturedSelection {
-    /// Validate both target identity and the exact selection after the conversion delay.
+    /// Validate both target identity and the exact selection before submitting input.
     pub(super) fn is_current(&self) -> bool {
-        if !self.target.is_current() { return false; }
-        if crate::platform::win::secure_input::protect_current_context().is_secure() {
+        if !self.target.is_current() {
+            return false;
+        }
+        if crate::platform::win::secure_input::protect_current_context().blocks_text() {
             return false;
         }
         if self.target.is_own_native_edit() {
@@ -165,16 +176,33 @@ impl ProbeWorker {
 }
 
 fn request(command: Command) -> Option<Response> {
-    static WORKER: OnceLock<Option<BoundedWorker<Command, Response>>> = OnceLock::new();
-    WORKER.get_or_init(|| {
-        BoundedWorker::start("selection-probe", || {
-            let mut worker = ProbeWorker {
-                state: ProbeState::default(),
-                apartment: ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok()),
-            };
-            move |command| worker.process(command)
-        }).ok()
-    }).as_ref()?.request(command, PROBE_TIMEOUT)
+    type Worker = OnceLock<Option<BoundedWorker<Command, Response>>>;
+    static AUTOMATION: Worker = OnceLock::new();
+    static NATIVE: Worker = OnceLock::new();
+    let target = match &command {
+        Command::Capture(target, _) => *target,
+        Command::Validate(selection) => selection.target,
+    };
+    let worker = if is_native_edit(target.focus_hwnd()) {
+        &NATIVE
+    } else {
+        &AUTOMATION
+    };
+    worker
+        .get_or_init(|| {
+            BoundedWorker::start("selection-probe", || {
+                let mut worker = ProbeWorker {
+                    state: ProbeState::default(),
+                    apartment: ComGuard(
+                        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
+                    ),
+                };
+                move |command| worker.process(command)
+            })
+            .ok()
+        })
+        .as_ref()?
+        .request(command, PROBE_TIMEOUT)
 }
 
 pub(super) fn probe_selection(max_chars: usize) -> SelectionProbe {
@@ -212,7 +240,7 @@ impl ProbeState {
         }
         let Some(automation) = self.automation.as_ref() else { return Ok(SelectionProbe::Blocked); };
         let element = unsafe { automation.GetFocusedElement() }?;
-        if unsafe { element.CurrentIsPassword() }.is_ok_and(|value| value.as_bool()) {
+        if unsafe { element.CurrentIsPassword()? }.as_bool() {
             crate::input::ring_buffer::clear_secure_input_data();
             return Ok(SelectionProbe::Blocked);
         }
@@ -253,6 +281,10 @@ impl ProbeState {
         };
         if selection.identity != SelectionIdentity::Automation(snapshot.generation) { return Ok(false); }
         let element = unsafe { automation.GetFocusedElement() }?;
+        if unsafe { element.CurrentIsPassword()? }.as_bool() {
+            crate::input::ring_buffer::clear_secure_input_data();
+            return Ok(false);
+        }
         if !unsafe { automation.CompareElements(&snapshot.element, &element) }?.as_bool() {
             return Ok(false);
         }
@@ -297,7 +329,7 @@ fn same_native_selection(selection: &CapturedSelection) -> bool {
 fn probe_native(target: FocusTarget, max_chars: usize) -> SelectionProbe {
     if !target.is_current() { return SelectionProbe::Blocked; }
     let hwnd = target.focus_hwnd();
-    if crate::platform::win::secure_input::win32_password_state(hwnd) == Some(true) {
+    if crate::platform::win::secure_input::win32_password_state(hwnd) != Some(false) {
         crate::input::ring_buffer::clear_secure_input_data();
         return SelectionProbe::Blocked;
     }
@@ -320,14 +352,6 @@ fn probe_native(target: FocusTarget, max_chars: usize) -> SelectionProbe {
     SelectionProbe::Selected(CapturedSelection {
         text: selected, target, identity: SelectionIdentity::Native { start, end }, max_chars,
     })
-}
-
-fn is_native_edit(hwnd: HWND) -> bool {
-    let mut class_name = [0u16; 128];
-    let len = unsafe { GetClassNameW(hwnd, &mut class_name) };
-    if len <= 0 { return false; }
-    let class = String::from_utf16_lossy(&class_name[..len as usize]);
-    class == "Edit" || class.starts_with("RichEdit") || class.starts_with("RICHEDIT")
 }
 
 fn read_window_text(hwnd: HWND) -> Option<Vec<u16>> {

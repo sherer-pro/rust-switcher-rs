@@ -97,8 +97,19 @@ For each field:
 9. Confirm Switch Layout and the AutoConvert toggle still work in the secure field without
    converting text.
 
-Record any custom control for which secure-field detection is unavailable. An inaccessible custom
-password control is a known fail-open boundary and must not be marked as protected.
+For a control with unknown protection status, verify ordinary typing still
+works, the tray reports the refusal and no text is captured or replaced.
+Repeat in two browser fields sharing a window. Check for lost first letters
+and ensure a delayed conversion cannot affect the second field.
+
+## Command latency and cancellation
+
+Measure from the final key release to visible text and language changes
+separately. Compare double Shift and Alt with Smarter hotkeys off and on.
+Check continued typing, a click during conversion, held modifiers, a slow
+editor and session lock. A cancelled request must never run later.
+Check the next letter as well as the tray status. An accepted input batch
+alone does not prove that the editor applied it.
 
 ## Clipboard
 
@@ -145,7 +156,7 @@ Only run the hosted All and Pair fixtures in their designated environment.
 | Setup and action | Expected observation |
 | --- | --- |
 | Start visibly and hidden. Deny the test account access to its test Run setting. Repeat after restoring access. | The unavailable checkbox is disabled and the rest of the window works. The next launch can read the setting. |
-| In two Edit controls, change focus after the first or second Shift, while a command is queued and during the 100 ms delay. Repeat with a mouse click and a new token after an AutoConvert delimiter. | A gesture started in A cannot edit B. The newer token stays intact. A rapid Word then Sequence in A still works. |
+| In two Edit controls, change focus after the first or second Shift, while a command is queued and while a test provider delays its response. Repeat with a mouse click and a new token after an AutoConvert delimiter. | A gesture started in A cannot edit B. The newer token stays intact. A rapid Word then Sequence in A still works. |
 | Assign the same shortcut to Selection, Last Word and Switch Layout. Try a selection, no selection, a blocked probe and a password Edit. Repeat with two installed layouts. | A selection wins, an absent selection permits the word, a blocked probe stops fallback. Password input allows only a layout request. Record actual HKL separately from request success. |
 | Disable each default sequence and restart. Try a conflicting saved profile, then malformed TOML. Exercise Cancel and tray theme changes. | Disabled slots stay empty. Conflicting gestures do not run. Failed reads leave the file bytes intact. Apply can replace the profile after correction. |
 | Have a helper window hold one legacy system shortcut. Apply, test later slots, release the shortcut and Apply again. | The unavailable action is named. Independent slots work. One press after retry runs the recovered action once. |
@@ -164,6 +175,8 @@ cargo +nightly test --locked --bin rust-switcher measure_hidden_edit_security_st
 Compare 20 first visits and 80 repeat visits per case. Record median, p95,
 maximum, failures and skips for Win32 style inspection, COM setup, element
 lookup, password property, direct keyboard-table translation and total time.
+Each sample creates a new MTA client. The application reuses its client.
+The measurement excludes worker queueing and the 25 ms request limit.
 The four cases are ordinary Edit, password Edit, a 10 ms property delay and a
 missing property result. A positive native password style must bypass UIA and
 decoding. Keep the output in ignored local logs.

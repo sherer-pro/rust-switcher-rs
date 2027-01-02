@@ -67,6 +67,16 @@ removals separately where older profiles supplied defaults. Older binaries
 can re-enable those shortcuts. If a legacy Windows hotkey is busy, free it
 and press Apply to retry.
 
+For immediate double taps, leave **Smarter hotkeys** off or assign Smart
+actions to different keys. A double tap that also starts a triple tap waits
+up to 325 ms for the third tap. Disabling Smart actions keeps their assignments.
+There is no fixed delay before conversion. Typing more text or clicking before
+a pending replacement cancels it.
+
+Hover over the tray icon for the last command status and elapsed time. The
+counter tracks text batches accepted by Windows. Check the editor for the
+actual text and the input language, especially after a partial replacement.
+
 ## Keyboard languages
 
 Add or remove keyboard layouts in Windows. Rust Switcher uses that list directly;
@@ -113,7 +123,7 @@ It does not upload typed text, selections, input history, or preferences to
 the developer or third parties.
 
 Recent input is held temporarily in memory to support conversion; preferences
-are saved locally. Confirmed password fields clear the journal and its cache,
+are saved locally. Password fields and fields with unknown protection status clear the journal and its cache,
 and block journaling and text conversion. The [privacy policy](PRIVACY.md) explains
 detection limits, retention, clipboard behavior, and metadata-only development logging.
 

@@ -1,22 +1,19 @@
-use std::{thread, time::Duration};
-
 use mapping::ConversionDirection;
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
-    UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardLayout, HKL, VK_LSHIFT, VK_RSHIFT},
-        WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
-        },
-    },
+use windows::Win32::UI::{
+    Input::KeyboardAndMouse::{GetKeyboardLayout, HKL},
+    WindowsAndMessaging::GetForegroundWindow,
 };
 
 use super::{
     mapping,
     multilang::{self, Policy},
-    selection_probe::{CapturedSelection, SelectionProbe, probe_selection},
+    selection_probe::{CapturedSelection, FocusTarget, SelectionProbe, probe_selection},
 };
-use crate::{conversion::input::replace_selection_unicode, layout_list, platform::win::layouts};
+use crate::{
+    conversion::input::replace_selection_unicode,
+    layout_list,
+    platform::win::{intent, layouts},
+};
 
 const MAX_SELECTION_CHARS: usize = 512;
 
@@ -67,11 +64,6 @@ fn convert_selection_impl(is_current: impl Fn() -> bool, mode: SelectionDirectio
         return;
     }
 
-    if !wait_shift_released(150) {
-        tracing::info!("wait_shift_released returned false");
-        return;
-    }
-
     match convert_selection_outcome(is_current, MAX_SELECTION_CHARS, mode) {
         ConvertOutcome::Noop => tracing::trace!("no selection"),
         ConvertOutcome::Ok | ConvertOutcome::Cancelled => {}
@@ -99,7 +91,7 @@ enum ConvertOutcome {
 }
 
 // An absent selection may authorize fallback. Check the command both before
-// entering the probe (including after a Shift wait) and when the probe returns.
+// entering the probe and when the probe returns. The command owner waits for modifiers.
 fn probe_current(
     is_current: &impl Fn() -> bool,
     probe: impl FnOnce() -> SelectionProbe,
@@ -126,7 +118,10 @@ fn convert_selection_outcome(
     let selection = match probe_current(&is_current, || probe_selection(max_chars)) {
         SelectionProbe::Absent => return ConvertOutcome::Noop,
         // A busy or unreadable target must not fall through to last-word deletion.
-        SelectionProbe::Blocked => return ConvertOutcome::Cancelled,
+        SelectionProbe::Blocked => {
+            intent::note("Selection unavailable");
+            return ConvertOutcome::Cancelled;
+        }
         SelectionProbe::Selected(selection) => selection,
     };
 
@@ -167,48 +162,37 @@ fn convert_selection_from_text(
         layouts::foreground_layout()
     };
     let Some(plan) = multilang::plan_text(text, source, policy) else {
+        intent::note("No conversion plan");
         return Ok(());
     };
 
-    thread::sleep(Duration::from_millis(u64::from(
-        crate::config::CONVERSION_DELAY_MS,
-    )));
-
-    if !is_current() || !selection.is_current() {
-        return Err(ConvertSelectionError::TargetChanged);
-    }
-
-    // One SendInput call keeps Delete, insertion and reselection together.
-    // Recheck the ordered layout set, window and command at the input boundary.
+    // Validate the actual range after building the batch and checking the field.
+    // UIA can block during validation, so finish with cheap command checks.
+    let mut changed = false;
     if !replace_selection_unicode(&plan.text, || {
-        plan.layouts_are_current() && selection.target.is_current() && is_current()
+        changed = !is_current()
+            || !selection.is_current()
+            || !plan.layouts_are_current()
+            || !selection.target.is_current()
+            || !is_current();
+        !changed
     }) {
+        if changed {
+            intent::note("Selection changed");
+            return Err(ConvertSelectionError::TargetChanged);
+        }
         return Err(ConvertSelectionError::InputRejected);
     }
 
     // Input was already accepted. A late activation failure must not replay it.
-    if !is_current()
-        || !selection.target.is_current()
-        || layouts::activate_layout_for_window(plan.target, selection.target.foreground_hwnd())
-            .is_err()
+    if !is_current() || layouts::activate_layout_for_window(plan.target, selection.target).is_err()
     {
+        intent::note("Layout request failed");
         tracing::warn!("selection input accepted but the layout change could not be requested");
     }
+    // Invalidating this journal advances the generation and revokes the command.
+    crate::input::ring_buffer::invalidate();
     Ok(())
-}
-
-/// Returns the current foreground window, or `None` if it is null.
-fn foreground_window() -> Option<HWND> {
-    let fg = unsafe { GetForegroundWindow() };
-    (!fg.0.is_null()).then_some(fg)
-}
-
-/// Returns the current keyboard layout for the thread owning `fg`.
-fn current_layout_for_window(fg: HWND) -> HKL {
-    unsafe {
-        let tid = GetWindowThreadProcessId(fg, None);
-        GetKeyboardLayout(tid)
-    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -248,46 +232,28 @@ fn expected_direction_for_layout(hkl: HKL) -> Option<ConversionDirection> {
 }
 
 pub(crate) fn expected_direction_for_foreground_window() -> Option<ConversionDirection> {
-    let fg = foreground_window()?;
-    let layout = current_layout_for_window(fg);
+    let focus = FocusTarget::capture()?;
+    let layout = unsafe { GetKeyboardLayout(focus.thread_id()) };
     expected_direction_for_layout(layout)
 }
 
-/// Switches the keyboard layout for the current foreground window to the next installed layout.
-///
-/// Algorithm:
-/// - obtains the foreground window
-/// - reads the current layout for that window thread
-/// - enumerates installed layouts
-/// - selects the next one cyclically
-/// - posts `WM_INPUTLANGCHANGEREQUEST` to the window
-///
-/// Returns `Ok(())` when the operation is completed or skipped:
-/// - no foreground window
-/// - no layouts available
-///
-/// Returns `Err` only if posting the request fails.
+/// Cycle the layouts installed for the focused input thread.
 pub fn switch_keyboard_layout() -> windows::core::Result<()> {
-    let Some(target) = super::FocusTarget::capture() else {
+    let Some(target) = FocusTarget::capture() else {
         return Ok(());
     };
     switch_layout_for(target)
 }
 
-pub(crate) fn switch_layout_for(target: super::FocusTarget) -> windows::core::Result<()> {
-    let fg = target.foreground_hwnd();
-    let cur = current_layout_for_window(fg);
-    // Cycle over the complete raw order, including IMEs and duplicate handles.
+pub(crate) fn switch_layout_for(target: FocusTarget) -> windows::core::Result<()> {
+    let cur = unsafe { GetKeyboardLayout(target.thread_id()) };
+    // Keep the raw order for explicit cycling, including IMEs and duplicate handles.
     let layouts = layout_list::read(usize::MAX);
     if layouts.is_empty() {
         return Ok(());
     }
-
     let next = next_layout(&layouts, cur);
-    if !target.is_current() {
-        return Ok(());
-    }
-    post_layout_change(fg, next)
+    layouts::request_cycle_layout(layouts::LayoutId(next.0 as usize), target)
 }
 
 /// Returns the next layout in `layouts` after `cur`, cycling back to the first.
@@ -299,42 +265,6 @@ fn next_layout(layouts: &[HKL], cur: HKL) -> HKL {
         .position(|&h| h == cur)
         .and_then(|i| layouts.get((i + 1) % layouts.len()).copied())
         .unwrap_or(cur)
-}
-
-/// Posts a layout change request message to the foreground window.
-///
-/// Uses `WM_INPUTLANGCHANGEREQUEST`. The `hkl` is passed through `LPARAM`.
-fn post_layout_change(fg: HWND, hkl: HKL) -> windows::core::Result<()> {
-    unsafe {
-        PostMessageW(
-            Some(fg),
-            WM_INPUTLANGCHANGEREQUEST,
-            WPARAM(0),
-            LPARAM(hkl.0 as isize),
-        )?;
-    }
-    Ok(())
-}
-
-/// Waits until both left and right Shift keys are released or the timeout elapses.
-///
-/// Returns `true` as soon as neither Shift key is currently pressed.
-pub fn wait_shift_released(timeout_ms: u64) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
-
-    while std::time::Instant::now() < deadline {
-        let l = unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) }.cast_unsigned();
-        let r = unsafe { GetAsyncKeyState(i32::from(VK_RSHIFT.0)) }.cast_unsigned();
-
-        let released = (l & 0x8000) == 0 && (r & 0x8000) == 0;
-        if released {
-            return true;
-        }
-
-        thread::sleep(Duration::from_millis(1));
-    }
-
-    false
 }
 
 /// Checks whether text is eligible for selection conversion.

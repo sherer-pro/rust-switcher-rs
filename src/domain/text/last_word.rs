@@ -1,10 +1,6 @@
-use std::{
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
 };
 
 use super::{
@@ -12,7 +8,7 @@ use super::{
     mapping::{ConversionDirection, conversion_direction_for_text, convert_ru_en_with_direction},
     multilang::{self, Policy},
     selection_probe::FocusTarget,
-    smart, switch_keyboard_layout, wait_shift_released,
+    smart, switch_keyboard_layout,
 };
 use crate::{
     conversion::input::{Delivery, replace_before_caret},
@@ -173,7 +169,7 @@ impl<'a> Payload<'a> {
 }
 
 fn is_secure() -> bool {
-    crate::platform::win::secure_input::protect_current_context().is_secure()
+    crate::platform::win::secure_input::protect_current_context().blocks_text()
 }
 
 /// Own the extracted runs until one terminal decision. Only a batch that
@@ -267,9 +263,7 @@ impl<'a> JournalRestore<'a> {
             policy,
             || payload.write(plan.runs),
             || {
-                if let Err(error) =
-                    layouts::activate_layout_for_window(plan.target, target.foreground_hwnd())
-                {
+                if let Err(error) = layouts::activate_layout_for_window(plan.target, target) {
                     tracing::warn!(%error, "layout activation failed after journal commit");
                 }
             },
@@ -598,20 +592,17 @@ fn is_cyrillic(ch: char) -> bool {
     ('\u{0400}'..='\u{04FF}').contains(&ch) || ('\u{0500}'..='\u{052F}').contains(&ch)
 }
 
-fn prepare_target(is_current: &impl Fn() -> bool, policy: Policy) -> Option<FocusTarget> {
+fn prepare_target(is_current: &impl Fn() -> bool) -> Option<FocusTarget> {
     let target = FocusTarget::capture()?;
-    if !is_current() || (policy != Policy::Automatic && !wait_shift_released(150)) {
+    if !is_current() {
         return None;
     }
-    let delay_ms = crate::config::CONVERSION_DELAY_MS;
-    tracing::trace!(delay_ms, "sleep before convert");
-    thread::sleep(Duration::from_millis(u64::from(delay_ms)));
     (!is_secure() && target.is_current() && is_current()).then_some(target)
 }
 
 #[tracing::instrument(level = "trace", skip(is_current))]
 fn convert_last_word_impl(is_current: impl Fn() -> bool, policy: Policy) -> bool {
-    let Some(target) = prepare_target(&is_current, policy) else {
+    let Some(target) = prepare_target(&is_current) else {
         return true;
     };
     let current = || target.is_current() && is_current();
@@ -629,7 +620,7 @@ fn convert_last_word_impl(is_current: impl Fn() -> bool, policy: Policy) -> bool
 
 #[tracing::instrument(level = "trace", skip(is_current))]
 fn convert_last_sequence_impl(is_current: impl Fn() -> bool, policy: Policy) {
-    let Some(target) = prepare_target(&is_current, policy) else {
+    let Some(target) = prepare_target(&is_current) else {
         return;
     };
     let Some(payload) = take_last_sequence_payload() else {

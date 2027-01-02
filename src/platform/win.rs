@@ -8,6 +8,7 @@
 mod autostart;
 mod commands;
 pub(crate) mod hotkey_format;
+pub(crate) mod intent;
 pub(crate) mod keyboard;
 pub(crate) mod layouts;
 pub(crate) mod menu_theme;
@@ -27,7 +28,13 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{HFONT, UpdateWindow},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
+        },
         UI::{
             Input::KeyboardAndMouse::{EnableWindow, SetFocus},
             WindowsAndMessaging::{
@@ -37,7 +44,8 @@ use windows::{
                 WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
                 WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONDOWN,
                 WM_MBUTTONDOWN, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND,
-                WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+                WM_TIMER, WM_WTSSESSION_CHANGE, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+                WTS_SESSION_LOCK,
             },
         },
     },
@@ -75,6 +83,8 @@ use crate::{
 
 const WM_APP_APPLY_THEME: u32 = WM_APP + 1;
 const WM_APP_RUN_RUNTIME_COMMAND: u32 = WM_APP + 2;
+const WM_APP_COMMAND_RESULT: u32 = WM_APP + 5;
+const JOURNAL_EXPIRY_TIMER: usize = 0x5302;
 const PLAYGROUND_HIDE_TIMER_ID: usize = 0x5300;
 const PLAYGROUND_VISIBLE_MS: u32 = 5 * 60 * 1000;
 
@@ -173,10 +183,8 @@ fn refresh_tray_tooltip(hwnd: HWND, state: &AppState) {
     } else {
         "disabled".to_string()
     };
-    let tooltip = format!(
-        "AutoConvert: {status}\r\nToggle hotkey: {}\r\nClick: show/hide",
-        hotkey
-    );
+    let last = intent::tooltip().unwrap_or_else(|| "Click to show or hide".into());
+    let tooltip = format!("AutoConvert {status} ({hotkey})\r\n{last}");
 
     if let Err(e) = tray::set_presentation(
         hwnd,
@@ -353,6 +361,7 @@ fn apply_config_runtime(hwnd: HWND, state: &mut AppState, cfg: &config::Config) 
     state.runtime_chord_capture = Default::default();
     state.hotkey_sequence_progress = Default::default();
     state.pending_runtime_commands.clear();
+    crate::input::ring_buffer::advance_revision();
     for (name, error) in state.registrations.apply(hwnd, cfg) {
         ui::error_notifier::push(
             hwnd,
@@ -373,6 +382,7 @@ pub(crate) fn set_autoconvert_feature_enabled_from_ui(
     state: &mut AppState,
     enabled: bool,
 ) {
+    intent::cancel_autoconvert();
     let cancelled_deferred_pause = state.set_autoconvert_feature_enabled(enabled);
     if cancelled_deferred_pause {
         unsafe {
@@ -563,6 +573,12 @@ fn on_create(hwnd: HWND) -> LRESULT {
         STARTUP_FAILURE.set(Some(error));
         return LRESULT(-1);
     }
+    if unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_err() {
+        tracing::warn!("session lock notifications unavailable");
+    }
+    if unsafe { SetTimer(Some(hwnd), JOURNAL_EXPIRY_TIMER, 15_000, None) } == 0 {
+        tracing::warn!("journal expiration timer unavailable");
+    }
     if let Some(dark) = state::with_state(hwnd, |s| s.current_theme_dark) {
         unsafe {
             if PostMessageW(Some(hwnd), WM_APP_APPLY_THEME, WPARAM(0), LPARAM(0)).is_err() {
@@ -686,7 +702,22 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             LRESULT(0)
         }
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_LOCK as usize => {
+            crate::input::ring_buffer::clear_secure_input_data();
+            keyboard::mods::reset_mods_state();
+            with_state_mut_do(hwnd, |state| {
+                keyboard::sequence::clear_deferred_sequence(hwnd, state);
+                state.runtime_chord_capture = Default::default();
+                state.hotkey_capture.pending_mods_valid = false;
+                state.hotkey_sequence_progress = Default::default();
+                state.pending_runtime_commands.clear();
+            });
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            let _ = unsafe { KillTimer(Some(hwnd), JOURNAL_EXPIRY_TIMER) };
+            let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
+            crate::input::ring_buffer::clear_secure_input_data();
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -704,6 +735,10 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
 
+        WM_APP_COMMAND_RESULT => {
+            let _ = state::with_state(hwnd, |state| refresh_tray_tooltip(hwnd, state));
+            LRESULT(0)
+        }
         WM_APP_RUN_RUNTIME_COMMAND => {
             runtime::process_next(hwnd);
             LRESULT(0)
@@ -903,6 +938,10 @@ fn on_hotkey(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 }
 
 fn on_timer(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
+    if wparam.0 == JOURNAL_EXPIRY_TIMER {
+        crate::input::ring_buffer::expire_idle_input();
+        return LRESULT(0);
+    }
     if wparam.0 == PLAYGROUND_HIDE_TIMER_ID {
         with_state_mut_do(hwnd, |state| hide_playground(hwnd, state));
         return LRESULT(0);
@@ -947,6 +986,12 @@ fn set_autoconvert_enabled_from_tray(
         return;
     }
 
+    if !enabled {
+        intent::cancel_autoconvert();
+        state
+            .pending_runtime_commands
+            .retain(|q| q.command != RuntimeCommand::AutoconvertLastWord);
+    }
     state.autoconvert_enabled = enabled;
 
     refresh_tray_tooltip(hwnd, state);

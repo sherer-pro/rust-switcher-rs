@@ -146,7 +146,10 @@ pub(super) fn take_deferred_sequence(
     Some(deferred)
 }
 
-pub(super) fn clear_deferred_sequence(hwnd: HWND, state: &mut crate::app::AppState) {
+pub(in crate::platform::win) fn clear_deferred_sequence(
+    hwnd: HWND,
+    state: &mut crate::app::AppState,
+) {
     state.deferred_sequence_hotkey = None;
     clear_all_sequence_progress(state);
     unsafe {
@@ -401,6 +404,9 @@ pub(crate) fn try_match_any_sequence_slot(
     if consumed {
         SequenceMatch::Consumed
     } else {
+        // An unbound key belongs to the editor. It cancels even a pending
+        // non-text action, which would otherwise run when the timer fires.
+        take_deferred_sequence(state);
         SequenceMatch::NoMatch
     }
 }
@@ -435,7 +441,15 @@ fn advance(
         state.hotkey_sequence_progress.origin = None;
         return (matched, TriggerStamp::default());
     }
-    let stamp = origin.unwrap_or_else(capture);
+    let mut stamp = origin.unwrap_or_else(capture);
+    if matches!(
+        matched,
+        SequenceMatch::Triggered(_) | SequenceMatch::Pending(..)
+    ) {
+        // The first chord owns the target and generation, but a long gesture
+        // must not spend the command lifetime before it is recognized.
+        stamp.issued = Some(std::time::Instant::now());
+    }
     if matches!(
         matched,
         SequenceMatch::Consumed | SequenceMatch::Pending(..)
@@ -468,9 +482,17 @@ pub(crate) fn try_match_any_sequence(
         dispatch(hwnd, state, slot, deferred.stamp);
     }
 
+    let timer_pending = state.deferred_sequence_hotkey.is_some();
     let (matched, stamp) = advance(state, chord, now_ms, TriggerStamp::capture);
     match matched {
-        SequenceMatch::NoMatch => Ok(false),
+        SequenceMatch::NoMatch => {
+            if timer_pending {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), DEFERRED_SEQUENCE_TIMER_ID);
+                }
+            }
+            Ok(false)
+        }
         SequenceMatch::Consumed => Ok(true),
         SequenceMatch::Pending(_, delay_ms) => {
             arm_timer(state, stamp, || unsafe {
@@ -569,10 +591,12 @@ mod tests {
         let a = TriggerStamp {
             target: Some(crate::domain::text::FocusTarget::fixture(8)),
             generation: 4,
+            ..Default::default()
         };
         let b = TriggerStamp {
             target: Some(crate::domain::text::FocusTarget::fixture(9)),
             generation: 5,
+            ..Default::default()
         };
         assert_eq!(
             advance(&mut state, chord, 100, || a).0,
@@ -604,6 +628,48 @@ mod tests {
     }
 
     #[test]
+    fn command_lifetime_begins_at_recognition_but_keeps_the_first_chord_context() {
+        use std::time::{Duration, Instant};
+
+        let chord = modifier_only_chord(MOD_SHIFT.0, MODVK_LSHIFT);
+        let mut state = state_with_sequences(HotkeySequenceValues {
+            last_word: Some(double_modifier_sequence(MOD_SHIFT.0, MODVK_LSHIFT)),
+            smart_last_word: Some(triple_modifier_sequence(MOD_SHIFT.0, MODVK_LSHIFT)),
+            ..Default::default()
+        });
+        let first = TriggerStamp {
+            target: Some(crate::domain::text::FocusTarget::fixture(8)),
+            generation: 4,
+            issued: Instant::now().checked_sub(Duration::from_secs(2)),
+        };
+        assert_eq!(
+            advance(&mut state, chord, 100, || first).0,
+            SequenceMatch::Consumed
+        );
+        let now = TriggerStamp {
+            generation: 6,
+            ..first
+        };
+        let before = Instant::now();
+        let (action, pending) = advance(&mut state, chord, 1_000, || now);
+        assert_eq!(action, SequenceMatch::Pending(HotkeySlot::LastWord, 325));
+        assert_eq!(pending.target, first.target);
+        assert_eq!(pending.generation, first.generation);
+        assert!(pending.issued.is_some_and(|time| time >= before));
+        arm_timer(&mut state, pending, || Ok(())).unwrap();
+        assert_eq!(
+            state.deferred_sequence_hotkey.unwrap().stamp.issued,
+            pending.issued
+        );
+        let before = Instant::now();
+        let (action, stamp) = advance(&mut state, chord, 1_324, || now);
+        assert_eq!(action, SequenceMatch::Triggered(HotkeySlot::SmartLastWord));
+        assert_eq!(stamp.target, first.target);
+        assert_eq!(stamp.generation, first.generation);
+        assert!(stamp.issued.is_some_and(|time| time >= before));
+    }
+
+    #[test]
     fn failed_timer_discards_the_prefix_and_allows_an_immediate_retry() {
         let mut state = state_with_sequences(HotkeySequenceValues {
             last_word: Some(double_modifier_sequence(MOD_SHIFT.0, MODVK_LSHIFT)),
@@ -623,6 +689,7 @@ mod tests {
             let original = TriggerStamp {
                 target: Some(crate::domain::text::FocusTarget::fixture(8)),
                 generation: 4,
+                ..Default::default()
             };
             if start == 0 {
                 assert!(
@@ -1246,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_double_shift_does_not_flush_for_chord_that_is_only_a_future_step() {
+    fn key_that_is_only_a_future_step_cancels_the_pending_double() {
         let ctrl_then_a = HotkeySequence {
             first: modifier_only_chord(MOD_CONTROL.0, MODVK_RCTRL),
             second: Some(letter_chord(b'A')),
@@ -1275,9 +1342,10 @@ mod tests {
             None
         );
         assert_eq!(
-            state.deferred_sequence_hotkey.map(|deferred| deferred.slot),
-            Some(HotkeySlot::LastWord)
+            try_match_any_sequence_slot(&mut state, letter_a, 300),
+            SequenceMatch::NoMatch
         );
+        assert!(state.deferred_sequence_hotkey.is_none());
     }
 
     #[test]

@@ -1,4 +1,6 @@
-//! Opt-in timings for the synchronous security check and table translation.
+//! Opt-in direct provider timings for comparison with the synchronous baseline.
+//! Each sample creates a fresh MTA client. The application reuses the client on
+//! its bounded worker, so these numbers do not measure hook latency or timeouts.
 //! Never install a hook, query focus, send keys, or inspect a control's text.
 //! The total excludes hook dispatch, the journal and the decoder's worker queue.
 

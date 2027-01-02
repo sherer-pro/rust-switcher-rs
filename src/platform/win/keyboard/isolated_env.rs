@@ -136,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_key_cancels_prefix_progress_but_does_not_dispatch_the_pending_double() {
+    fn ordinary_key_cancels_prefix_progress_and_the_pending_double() {
         let mut env = IsolatedHotkeyEnv::with_default_overlap_sequences();
         env.tap_left_shift(100);
         env.tap_left_shift(200);
@@ -154,9 +154,82 @@ mod tests {
                 .matched_chords,
             0
         );
-        assert_eq!(env.fire_deferred_timeout(), Some(HotkeySlot::LastWord));
+        assert_eq!(env.fire_deferred_timeout(), None);
         assert_eq!(env.tap_left_shift(600), SequenceMatch::Consumed);
-        assert_eq!(env.fired(), &[HotkeySlot::LastWord]);
+        assert!(env.fired().is_empty());
+    }
+
+    #[test]
+    fn typing_cancels_even_a_deferred_pause_toggle() {
+        let mut env = IsolatedHotkeyEnv::with_default_overlap_sequences();
+        env.state.active_hotkey_sequences.smart_last_sequence =
+            Some(modifier_sequence(MOD_CONTROL.0, MODVK_RCTRL, 3));
+        assert_eq!(env.tap_right_ctrl(100), SequenceMatch::Consumed);
+        assert_eq!(
+            env.tap_right_ctrl(200),
+            SequenceMatch::Pending(HotkeySlot::Pause, 325)
+        );
+        let key = HotkeyChord {
+            mods: 0,
+            mods_vks: 0,
+            vk: Some(u32::from(b'X')),
+        };
+        assert_eq!(env.tap(key, 250), SequenceMatch::NoMatch);
+        assert_eq!(env.fire_deferred_timeout(), None);
+        assert_eq!(env.tap_right_ctrl(600), SequenceMatch::Consumed);
+        assert!(env.fired().is_empty());
+    }
+
+    #[test]
+    fn default_assignments_survive_every_smart_and_autoconvert_combination() {
+        for (smart, auto) in [(false, false), (true, false), (false, true), (true, true)] {
+            let cfg = crate::config::Config {
+                smarter_hotkeys_enabled: smart,
+                autoconvert_feature_enabled: auto,
+                ..Default::default()
+            };
+            assert!(cfg.validate_hotkey_sequences().is_ok());
+            let saved = HotkeySequenceValues::from_config_all(&cfg);
+            assert!(saved.smart_last_word.is_some() && saved.smart_last_sequence.is_some());
+            assert!(saved.smart_selection.is_some() && saved.pause.is_some());
+            let mut env = IsolatedHotkeyEnv::default();
+            env.state.active_hotkey_sequences = HotkeySequenceValues::from_config(&cfg);
+            for (start, chord, slot) in [
+                (
+                    100,
+                    modifier_chord(MOD_SHIFT.0, MODVK_LSHIFT),
+                    HotkeySlot::LastWord,
+                ),
+                (
+                    650,
+                    modifier_chord(MOD_ALT.0, MODVK_LALT),
+                    HotkeySlot::LastSequence,
+                ),
+            ] {
+                assert_eq!(env.tap(chord, start), SequenceMatch::Consumed);
+                if smart {
+                    assert_eq!(
+                        env.tap(chord, start + 100),
+                        SequenceMatch::Pending(slot, 325)
+                    );
+                    assert_eq!(env.fire_deferred_timeout(), Some(slot));
+                } else {
+                    assert_eq!(env.tap(chord, start + 100), SequenceMatch::Triggered(slot));
+                    assert_eq!(env.fire_deferred_timeout(), None);
+                }
+            }
+            if auto {
+                assert_eq!(env.tap_right_ctrl(1_200), SequenceMatch::Consumed);
+                assert_eq!(
+                    env.tap_right_ctrl(1_300),
+                    SequenceMatch::Triggered(HotkeySlot::Pause)
+                );
+            } else {
+                assert_eq!(env.tap_right_ctrl(1_200), SequenceMatch::NoMatch);
+                assert_eq!(env.tap_right_ctrl(1_300), SequenceMatch::NoMatch);
+            }
+            assert_eq!(env.fired().len(), 2 + usize::from(auto));
+        }
     }
 
     #[test]

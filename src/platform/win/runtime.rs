@@ -1,5 +1,5 @@
 //! A single wake-up owns the FIFO. Never hold an AppState borrow over a
-//! selection provider, the release delay, or input injection.
+//! selection provider, modifier release, or input injection.
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -9,7 +9,7 @@ use windows::{
 };
 
 use super::{
-    WM_APP_RUN_RUNTIME_COMMAND, handle_pause_toggle,
+    WM_APP_RUN_RUNTIME_COMMAND, handle_pause_toggle, intent,
     secure_input::{self, SecureInputStatus},
     state::{with_state_mut, with_state_mut_do},
 };
@@ -24,18 +24,37 @@ use crate::{
 
 impl TriggerStamp {
     pub(crate) fn capture() -> Self {
+        // A gesture issued after idle expiry must get the new generation,
+        // even when the periodic window timer has not run yet.
+        ring_buffer::expire_idle_input();
+        Self::observe()
+    }
+
+    fn observe() -> Self {
         Self {
             target: FocusTarget::capture(),
             generation: ring_buffer::physical_edit_generation(),
+            issued: Some(std::time::Instant::now()),
         }
     }
 
-    fn matches(self, now: Self) -> bool {
-        self.target.is_some() && self.target == now.target && self.generation == now.generation
+    fn same_live_target(self, now: Self) -> bool {
+        self.target.is_some()
+            && self.target == now.target
+            && self
+                .issued
+                .zip(now.issued)
+                .is_some_and(|(issued, current)| {
+                    current.saturating_duration_since(issued) < intent::COMMAND_LIFETIME
+                })
     }
 
-    fn is_current(self) -> bool {
-        self.matches(Self::capture())
+    fn matches(self, now: Self) -> bool {
+        self.same_live_target(now) && self.generation == now.generation
+    }
+
+    pub(super) fn is_current(self) -> bool {
+        self.matches(Self::observe())
     }
 }
 
@@ -69,7 +88,7 @@ fn route(
         // Clearing secure input advances the generation. The layout-only path
         // still needs the original target and must never inspect its text.
         RuntimeCommand::Hotkey(HotkeyAction::SwitchLayout)
-            if status.is_secure() && stamp.target.is_some() && stamp.target == now.target =>
+            if status.blocks_text() && stamp.same_live_target(now) =>
         {
             Route::LayoutOnly
         }
@@ -98,31 +117,30 @@ fn dispatch_layout(
     }
 }
 
-fn execute(hwnd: HWND, queued: QueuedCommand, keys: &HotkeySequenceValues) {
+pub(super) fn execute(queued: QueuedCommand, keys: &HotkeySequenceValues) {
     let QueuedCommand { command, stamp } = queued;
     let status = secure_input::protect_current_context();
-    let route = route(command, status, stamp, TriggerStamp::capture());
+    let now = TriggerStamp::observe();
+    let route = route(command, status, stamp, now);
     match route {
         Route::Cancel => {
+            intent::note(if status.blocks_text() {
+                "Protected or unknown field"
+            } else {
+                "Context changed"
+            });
             tracing::trace!(
                 command = secure_input::command_kind(command),
-                secure = status.is_secure(),
+                secure = status.blocks_text(),
                 "cancelled conversion"
             );
             return;
         }
-        Route::Toggle => return with_state_mut_do(hwnd, |s| handle_pause_toggle(hwnd, s)),
-        Route::LayoutOnly | Route::Text => {}
+        Route::Toggle => return,
+        Route::LayoutOnly => intent::allow_layout_after_clear(now.generation),
+        Route::Text => {}
     }
-    let current = || {
-        stamp.is_current()
-            && super::state::with_state(hwnd, |s| {
-                s.runtime_command_running
-                    && (command != RuntimeCommand::AutoconvertLastWord
-                        || (s.autoconvert_feature_enabled && s.autoconvert_enabled))
-            })
-            .unwrap_or(false)
-    };
+    let current = intent::is_current;
     match command {
         RuntimeCommand::AutoconvertLastWord => {
             if current() && !ring_buffer::last_token_autoconverted() {
@@ -155,7 +173,7 @@ fn execute(hwnd: HWND, queued: QueuedCommand, keys: &HotkeySequenceValues) {
                 || conversion::convert_last_word_if_any(current),
                 || {
                     if let Some(target) = stamp.target
-                        && (status.is_secure() || current())
+                        && current()
                         && let Err(error) = convert::switch_layout_for(target)
                     {
                         tracing::warn!(?error, "layout request failed");
@@ -204,10 +222,23 @@ pub(super) fn enqueue(
     command: RuntimeCommand,
     stamp: TriggerStamp,
 ) {
-    state
-        .pending_runtime_commands
-        .push_back(QueuedCommand { command, stamp });
+    if !try_enqueue(state, QueuedCommand { command, stamp }) {
+        crate::platform::ui::notify::push_error(
+            hwnd,
+            "Rust Switcher",
+            "Conversion is busy. The command was cancelled.",
+        );
+        return;
+    }
     wake(hwnd, state);
+}
+
+fn try_enqueue(state: &mut AppState, queued: QueuedCommand) -> bool {
+    if state.pending_runtime_commands.len() >= intent::QUEUE_LIMIT {
+        return false;
+    }
+    state.pending_runtime_commands.push_back(queued);
+    true
 }
 
 fn begin(state: &mut AppState) -> Option<(QueuedCommand, HotkeySequenceValues)> {
@@ -222,7 +253,17 @@ fn begin(state: &mut AppState) -> Option<(QueuedCommand, HotkeySequenceValues)> 
 
 pub(super) fn process_next(hwnd: HWND) {
     match with_state_mut(hwnd, begin) {
-        Some(Some((queued, keys))) => execute(hwnd, queued, &keys),
+        Some(Some((queued, keys))) => match queued.command {
+            RuntimeCommand::Hotkey(HotkeyAction::PauseToggle) => {
+                with_state_mut_do(hwnd, |s| handle_pause_toggle(hwnd, s));
+            }
+            RuntimeCommand::AutoconvertLastWord
+                if !super::state::with_state(hwnd, |s| {
+                    s.autoconvert_feature_enabled && s.autoconvert_enabled
+                })
+                .unwrap_or(false) => {}
+            _ => intent::dispatch(intent::Job::new(queued, keys)),
+        },
         Some(None) => return,
         None => return super::state::defer_wake(hwnd),
     }
@@ -245,6 +286,7 @@ mod tests {
         TriggerStamp {
             target: Some(FocusTarget::fixture(field)),
             generation,
+            issued: Some(std::time::Instant::now()),
         }
     }
 
@@ -252,11 +294,9 @@ mod tests {
     fn queued_text_stays_with_its_original_field_and_physical_edit() {
         let a = stamp(10, 4);
         for action in [WORD, SEQUENCE, RuntimeCommand::AutoconvertLastWord, LAYOUT] {
-            for status in [NotSecure, Unknown] {
-                assert_eq!(route(action, status, a, a), Route::Text);
-                for changed in [stamp(11, 4), stamp(10, 5), TriggerStamp::default()] {
-                    assert_eq!(route(action, status, a, changed), Route::Cancel);
-                }
+            assert_eq!(route(action, NotSecure, a, a), Route::Text);
+            for changed in [stamp(11, 4), stamp(10, 5), TriggerStamp::default()] {
+                assert_eq!(route(action, NotSecure, a, changed), Route::Cancel);
             }
         }
         assert!(!TriggerStamp::default().matches(TriggerStamp::default()));
@@ -294,11 +334,11 @@ mod tests {
                             || trace.borrow_mut().push("layout"),
                         );
                         let mut expected = Vec::new();
-                        if !status.is_secure() && selection {
+                        if !status.blocks_text() && selection {
                             expected.push("selection");
                         }
-                        if status.is_secure() || !selection || !blocked {
-                            if !status.is_secure() && word {
+                        if status.blocks_text() || !selection || !blocked {
+                            if !status.blocks_text() && word {
                                 expected.push("word");
                             }
                             expected.push("layout");
@@ -313,17 +353,53 @@ mod tests {
     #[test]
     fn secure_layout_never_enters_shared_text_handler_even_after_journal_clear() {
         let a = stamp(10, 4);
-        assert_eq!(route(LAYOUT, Secure, a, stamp(10, 5)), Route::LayoutOnly);
-        assert_eq!(route(LAYOUT, Secure, a, stamp(11, 5)), Route::Cancel);
-        assert_eq!(route(WORD, Secure, a, a), Route::Cancel);
-        assert_eq!(
-            route(
-                RuntimeCommand::Hotkey(HotkeyAction::PauseToggle),
-                Secure,
-                a,
-                a
-            ),
-            Route::Toggle
+        let expired = TriggerStamp {
+            issued: a.issued.map(|t| t + intent::COMMAND_LIFETIME),
+            ..a
+        };
+        assert_eq!(route(WORD, NotSecure, a, expired), Route::Cancel);
+        for status in [Secure, Unknown] {
+            assert_eq!(route(LAYOUT, status, a, stamp(10, 5)), Route::LayoutOnly);
+            assert_eq!(route(LAYOUT, status, a, stamp(11, 5)), Route::Cancel);
+            assert_eq!(route(LAYOUT, status, a, expired), Route::Cancel);
+            assert_eq!(route(WORD, status, a, a), Route::Cancel);
+            assert_eq!(
+                route(
+                    RuntimeCommand::Hotkey(HotkeyAction::PauseToggle),
+                    status,
+                    a,
+                    a
+                ),
+                Route::Toggle
+            );
+        }
+    }
+
+    #[test]
+    fn full_queue_rejects_new_commands_without_evicting_older_ones() {
+        let mut state = AppState::default();
+        for _ in 0..intent::QUEUE_LIMIT {
+            assert!(try_enqueue(
+                &mut state,
+                QueuedCommand {
+                    command: WORD,
+                    stamp: stamp(1, 2)
+                }
+            ));
+        }
+        assert!(!try_enqueue(
+            &mut state,
+            QueuedCommand {
+                command: LAYOUT,
+                stamp: stamp(1, 2)
+            }
+        ));
+        assert_eq!(state.pending_runtime_commands.len(), intent::QUEUE_LIMIT);
+        assert!(
+            state
+                .pending_runtime_commands
+                .iter()
+                .all(|q| q.command == WORD)
         );
     }
 

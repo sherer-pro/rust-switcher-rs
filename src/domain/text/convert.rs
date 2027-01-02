@@ -1,12 +1,10 @@
-use std::{ptr::null_mut, thread, time::Duration};
+use std::{thread, time::Duration};
 
 use mapping::ConversionDirection;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::{
-        Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, VK_LSHIFT, VK_RSHIFT,
-        },
+        Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardLayout, HKL, VK_LSHIFT, VK_RSHIFT},
         WindowsAndMessaging::{
             GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
         },
@@ -18,7 +16,7 @@ use super::{
     multilang::{self, Policy},
     selection_probe::{CapturedSelection, SelectionProbe, probe_selection},
 };
-use crate::{app::AppState, conversion::input::replace_selection_unicode, platform::win::layouts};
+use crate::{conversion::input::replace_selection_unicode, layout_list, platform::win::layouts};
 
 const MAX_SELECTION_CHARS: usize = 512;
 
@@ -27,17 +25,20 @@ const MAX_SELECTION_CHARS: usize = 512;
 /// Returns `false` only when no supported selection is present. A failed probe
 /// returns `true` to suppress fallback input against an unreadable target.
 #[allow(dead_code)]
-#[tracing::instrument(level = "trace", skip(state))]
-pub fn convert_selection_if_any(state: &mut AppState) -> bool {
-    convert_selection_if_any_impl(state, SelectionDirectionMode::TextThenForeground)
+#[tracing::instrument(level = "trace", skip(is_current))]
+pub fn convert_selection_if_any(is_current: impl Fn() -> bool) -> bool {
+    convert_selection_if_any_impl(is_current, SelectionDirectionMode::TextThenForeground)
 }
 
-pub fn smart_convert_selection_if_any(state: &mut AppState) -> bool {
-    convert_selection_if_any_impl(state, SelectionDirectionMode::TextOnly)
+pub fn smart_convert_selection_if_any(is_current: impl Fn() -> bool) -> bool {
+    convert_selection_if_any_impl(is_current, SelectionDirectionMode::TextOnly)
 }
 
-fn convert_selection_if_any_impl(state: &mut AppState, mode: SelectionDirectionMode) -> bool {
-    match convert_selection_outcome(state, MAX_SELECTION_CHARS, mode) {
+fn convert_selection_if_any_impl(
+    is_current: impl Fn() -> bool,
+    mode: SelectionDirectionMode,
+) -> bool {
+    match convert_selection_outcome(is_current, MAX_SELECTION_CHARS, mode) {
         ConvertOutcome::Noop => false,
         ConvertOutcome::Ok | ConvertOutcome::Cancelled => true,
         ConvertOutcome::Err(e) => {
@@ -47,16 +48,19 @@ fn convert_selection_if_any_impl(state: &mut AppState, mode: SelectionDirectionM
     }
 }
 
-pub fn convert_selection(state: &mut AppState) {
-    convert_selection_impl(state, SelectionDirectionMode::TextThenForeground);
+pub fn convert_selection(is_current: impl Fn() -> bool) {
+    convert_selection_impl(is_current, SelectionDirectionMode::TextThenForeground);
 }
 
-pub fn smart_convert_selection(state: &mut AppState) {
-    convert_selection_impl(state, SelectionDirectionMode::TextOnly);
+pub fn smart_convert_selection(is_current: impl Fn() -> bool) {
+    convert_selection_impl(is_current, SelectionDirectionMode::TextOnly);
 }
 
-fn convert_selection_impl(state: &mut AppState, mode: SelectionDirectionMode) {
+fn convert_selection_impl(is_current: impl Fn() -> bool, mode: SelectionDirectionMode) {
     tracing::trace!("convert_selection called");
+    if !is_current() {
+        return;
+    }
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
         tracing::warn!("foreground window is null");
@@ -68,7 +72,7 @@ fn convert_selection_impl(state: &mut AppState, mode: SelectionDirectionMode) {
         return;
     }
 
-    match convert_selection_outcome(state, MAX_SELECTION_CHARS, mode) {
+    match convert_selection_outcome(is_current, MAX_SELECTION_CHARS, mode) {
         ConvertOutcome::Noop => tracing::trace!("no selection"),
         ConvertOutcome::Ok | ConvertOutcome::Cancelled => {}
         ConvertOutcome::Err(e) => {
@@ -94,22 +98,39 @@ enum ConvertOutcome {
     Err(ConvertSelectionError),
 }
 
+// An absent selection may authorize fallback. Check the command both before
+// entering the probe (including after a Shift wait) and when the probe returns.
+fn probe_current(
+    is_current: &impl Fn() -> bool,
+    probe: impl FnOnce() -> SelectionProbe,
+) -> SelectionProbe {
+    if !is_current() {
+        return SelectionProbe::Blocked;
+    }
+    let result = probe();
+    if is_current() {
+        result
+    } else {
+        SelectionProbe::Blocked
+    }
+}
+
 /// Attempts to convert selection and returns a high level outcome.
 ///
 /// Revalidates the captured target, selection range and text before input.
 fn convert_selection_outcome(
-    state: &mut AppState,
+    is_current: impl Fn() -> bool,
     max_chars: usize,
     mode: SelectionDirectionMode,
 ) -> ConvertOutcome {
-    let selection = match probe_selection(max_chars) {
+    let selection = match probe_current(&is_current, || probe_selection(max_chars)) {
         SelectionProbe::Absent => return ConvertOutcome::Noop,
         // A busy or unreadable target must not fall through to last-word deletion.
         SelectionProbe::Blocked => return ConvertOutcome::Cancelled,
         SelectionProbe::Selected(selection) => selection,
     };
 
-    match convert_selection_from_text(state, &selection, mode) {
+    match convert_selection_from_text(is_current, &selection, mode) {
         Ok(()) => ConvertOutcome::Ok,
         Err(e) => ConvertOutcome::Err(e),
     }
@@ -129,7 +150,7 @@ enum ConvertSelectionError {
 ///
 /// Keyboard layout switching is best effort and does not affect the result.
 fn convert_selection_from_text(
-    _state: &mut AppState,
+    is_current: impl Fn() -> bool,
     selection: &CapturedSelection,
     mode: SelectionDirectionMode,
 ) -> Result<(), ConvertSelectionError> {
@@ -148,25 +169,30 @@ fn convert_selection_from_text(
     let Some(plan) = multilang::plan_text(text, source, policy) else {
         return Ok(());
     };
-    let converted = plan.text;
 
     thread::sleep(Duration::from_millis(u64::from(
         crate::config::CONVERSION_DELAY_MS,
     )));
 
-    if !selection.is_current() {
+    if !is_current() || !selection.is_current() {
         return Err(ConvertSelectionError::TargetChanged);
     }
 
     // One SendInput call keeps Delete, insertion and reselection together.
-    // Recheck cheap window identity immediately before submitting that batch.
-    if !replace_selection_unicode(&converted, || selection.target.is_current()) {
+    // Recheck the ordered layout set, window and command at the input boundary.
+    if !replace_selection_unicode(&plan.text, || {
+        plan.layouts_are_current() && selection.target.is_current() && is_current()
+    }) {
         return Err(ConvertSelectionError::InputRejected);
     }
 
-    if selection.target.is_current() {
-        let _ =
-            layouts::activate_layout_for_window(plan.target, selection.target.foreground_hwnd());
+    // Input was already accepted. A late activation failure must not replay it.
+    if !is_current()
+        || !selection.target.is_current()
+        || layouts::activate_layout_for_window(plan.target, selection.target.foreground_hwnd())
+            .is_err()
+    {
+        tracing::warn!("selection input accepted but the layout change could not be requested");
     }
     Ok(())
 }
@@ -227,32 +253,6 @@ pub(crate) fn expected_direction_for_foreground_window() -> Option<ConversionDir
     expected_direction_for_layout(layout)
 }
 
-/// Enumerates installed keyboard layouts for the current desktop.
-///
-/// Returns an empty vector when enumeration fails or yields no results.
-fn installed_layouts() -> Vec<HKL> {
-    let n = unsafe { GetKeyboardLayoutList(None) };
-    let Ok(layout_count) = usize::try_from(n) else {
-        return Vec::new();
-    };
-    if layout_count == 0 {
-        return Vec::new();
-    }
-
-    let mut layouts = vec![HKL(null_mut()); layout_count];
-
-    let n2 = unsafe { GetKeyboardLayoutList(Some(layouts.as_mut_slice())) };
-    let Ok(filled) = usize::try_from(n2) else {
-        return Vec::new();
-    };
-    if filled == 0 {
-        return Vec::new();
-    }
-
-    layouts.truncate(filled);
-    layouts
-}
-
 /// Switches the keyboard layout for the current foreground window to the next installed layout.
 ///
 /// Algorithm:
@@ -268,17 +268,25 @@ fn installed_layouts() -> Vec<HKL> {
 ///
 /// Returns `Err` only if posting the request fails.
 pub fn switch_keyboard_layout() -> windows::core::Result<()> {
-    let Some(fg) = foreground_window() else {
+    let Some(target) = super::FocusTarget::capture() else {
         return Ok(());
     };
+    switch_layout_for(target)
+}
 
+pub(crate) fn switch_layout_for(target: super::FocusTarget) -> windows::core::Result<()> {
+    let fg = target.foreground_hwnd();
     let cur = current_layout_for_window(fg);
-    let layouts = installed_layouts();
+    // Cycle over the complete raw order, including IMEs and duplicate handles.
+    let layouts = layout_list::read(usize::MAX);
     if layouts.is_empty() {
         return Ok(());
     }
 
     let next = next_layout(&layouts, cur);
+    if !target.is_current() {
+        return Ok(());
+    }
     post_layout_change(fg, next)
 }
 
@@ -335,4 +343,42 @@ pub fn wait_shift_released(timeout_ms: u64) -> bool {
 /// `s.chars().nth(max_chars).is_none()` stops early for long strings, unlike `chars().count()`.
 pub(super) fn is_convertible_selection(s: &str, max_chars: usize) -> bool {
     !s.is_empty() && !s.contains('\n') && !s.contains('\r') && s.chars().nth(max_chars).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn stale_commands_skip_the_probe_and_cannot_authorize_fallback() {
+        let current = Cell::new(false);
+        let check = || current.get();
+        let stale = probe_current(&check, || panic!("stale command probed a field"));
+        assert!(matches!(stale, SelectionProbe::Blocked));
+        current.set(true);
+        let stale = probe_current(&check, || {
+            current.set(false);
+            SelectionProbe::Absent
+        });
+        assert!(matches!(stale, SelectionProbe::Blocked));
+        current.set(true);
+        assert!(matches!(
+            probe_current(&check, || SelectionProbe::Absent),
+            SelectionProbe::Absent
+        ));
+    }
+
+    #[test]
+    fn cycle_preserves_raw_order_and_keeps_an_absent_current_layout() {
+        let handles = layout_list::sample_handles();
+        assert_eq!(next_layout(&handles, handles[0]), handles[1]);
+        assert_eq!(next_layout(&handles, handles[1]), handles[2]);
+        assert_eq!(next_layout(&handles, handles[2]), handles[3]);
+        let missing = HKL(0x0419_0419usize as *mut _);
+        assert_eq!(next_layout(&handles, missing), missing);
+        assert_eq!(next_layout(&[], missing), missing);
+        assert_eq!(next_layout(&handles[..3], handles[2]), handles[0]);
+    }
 }

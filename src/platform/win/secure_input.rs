@@ -20,6 +20,10 @@ use crate::{
     input::hotkeys::HotkeyAction,
 };
 
+#[cfg(test)]
+#[path = "secure_input_timing.rs"]
+mod timing;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SecureInputStatus {
     Secure,
@@ -56,17 +60,29 @@ fn classify_secure_input(
     }
 }
 
-fn uia_is_password() -> Option<bool> {
+// Drop the client before releasing this thread's COM apartment.
+struct AutomationContext {
+    client: IUIAutomation,
+    _guard: CoUninitGuard,
+}
+
+fn automation_context() -> Option<AutomationContext> {
     let should_uninit = match unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
         Ok(()) => true,
         Err(e) if e.code() == RPC_E_CHANGED_MODE => false,
         Err(_) => return None,
     };
-    let _com_guard = CoUninitGuard(should_uninit);
+    let guard = CoUninitGuard(should_uninit);
+    let client = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    Some(AutomationContext {
+        client,
+        _guard: guard,
+    })
+}
 
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let focused = unsafe { automation.GetFocusedElement() }.ok()?;
+fn uia_is_password() -> Option<bool> {
+    let context = automation_context()?;
+    let focused = unsafe { context.client.GetFocusedElement() }.ok()?;
     unsafe { focused.CurrentIsPassword() }
         .ok()
         .map(|value| value.as_bool())
@@ -119,12 +135,21 @@ pub(crate) fn win32_password_state(hwnd: HWND) -> Option<bool> {
 }
 
 pub(crate) fn detect_current() -> SecureInputStatus {
-    let win32_is_password = focused_hwnd().and_then(win32_password_state);
+    detect_with(
+        focused_hwnd().and_then(win32_password_state),
+        uia_is_password,
+    )
+}
+
+fn detect_with(
+    win32_is_password: Option<bool>,
+    probe: impl FnOnce() -> Option<bool>,
+) -> SecureInputStatus {
     if win32_is_password == Some(true) {
         return SecureInputStatus::Secure;
     }
 
-    classify_secure_input(uia_is_password(), win32_is_password)
+    classify_secure_input(probe(), win32_is_password)
 }
 
 pub(crate) fn protect_current_context() -> SecureInputStatus {

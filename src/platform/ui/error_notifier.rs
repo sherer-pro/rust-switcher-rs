@@ -4,7 +4,6 @@ use windows::Win32::{
 };
 
 pub const WM_APP_ERROR: u32 = WM_APP + 101;
-pub const WM_APP_AUTOCONVERT: u32 = WM_APP + 102;
 
 use crate::app::{AppState, UiError};
 
@@ -26,8 +25,11 @@ pub fn push(
         _debug_text: debug_text,
     });
 
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_APP_ERROR, WPARAM(0), LPARAM(0));
+    if let Err(error) = unsafe { PostMessageW(Some(hwnd), WM_APP_ERROR, WPARAM(0), LPARAM(0)) } {
+        // This item has no wake. Do not let it consume a future error's signal.
+        state.errors.pop_back();
+        tracing::warn!(?error, "error queue wake-up failed");
+        crate::platform::ui::notify::push_error(hwnd, title, user_text);
     }
 }
 

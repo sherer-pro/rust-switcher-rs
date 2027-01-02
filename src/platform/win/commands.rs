@@ -88,7 +88,6 @@ fn handle_buttons(hwnd: HWND, id: i32) -> LRESULT {
                     "Failed to update smarter hotkey fields",
                     &e,
                 );
-                super::on_app_error(hwnd);
             }
         }),
 
@@ -101,26 +100,21 @@ fn handle_buttons(hwnd: HWND, id: i32) -> LRESULT {
             super::set_autoconvert_feature_enabled_from_ui(hwnd, state, enabled);
         }),
 
-        ControlId::Apply => with_state_mut_do(hwnd, |state| {
-            super::handle_apply(hwnd, state);
-        }),
-
-        ControlId::Cancel => with_state_mut_do(hwnd, |state| {
-            super::handle_cancel(hwnd, state);
-        }),
-
-        ControlId::Exit => with_state_mut_do(hwnd, |state| {
+        ControlId::Apply => super::handle_apply(hwnd),
+        ControlId::Cancel => super::handle_cancel(hwnd),
+        ControlId::Exit => {
             if let Err(e) = unsafe { DestroyWindow(hwnd) } {
-                crate::platform::ui::error_notifier::push(
-                    hwnd,
-                    state,
-                    T_UI,
-                    "Failed to close the window",
-                    &e,
-                );
-                super::on_app_error(hwnd);
+                with_state_mut_do(hwnd, |state| {
+                    crate::platform::ui::error_notifier::push(
+                        hwnd,
+                        state,
+                        T_UI,
+                        "Failed to close the window",
+                        &e,
+                    );
+                });
             }
-        }),
+        }
 
         _ => {}
     }

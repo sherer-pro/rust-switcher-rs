@@ -36,7 +36,7 @@ use windows::{
 
 use crate::platform::{
     ui::geom::{Layout, RectI},
-    win::state::{get_state, with_state_mut_do},
+    win::state::{paint_state, with_state_mut_do},
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -134,7 +134,7 @@ const BUTTON_LIGHT: ButtonPalette = ButtonPalette {
 
 fn resolve_theme_owner_hwnd(mut hwnd: HWND) -> HWND {
     for _ in 0..64 {
-        if get_state(hwnd).is_some() {
+        if paint_state(hwnd).is_some() {
             return hwnd;
         }
 
@@ -150,7 +150,7 @@ fn resolve_theme_owner_hwnd(mut hwnd: HWND) -> HWND {
 
 fn theme_for_hwnd(hwnd: HWND) -> (Theme, HWND) {
     let owner = resolve_theme_owner_hwnd(hwnd);
-    let dark = get_state(owner)
+    let dark = paint_state(owner)
         .map(|s| s.current_theme_dark)
         .unwrap_or(false);
 
@@ -536,7 +536,7 @@ fn apply_dark_ctlcolor(owner: HWND, hdc: HDC, hwnd_ctl: HWND, role: ControlRole)
     }
 
     if is_groupbox(hwnd_ctl) {
-        let Some(state) = get_state(owner) else {
+        let Some(state) = paint_state(owner) else {
             return HBRUSH::default();
         };
 
@@ -557,7 +557,7 @@ fn apply_dark_ctlcolor(owner: HWND, hdc: HDC, hwnd_ctl: HWND, role: ControlRole)
         SetBkColor(hdc, bg);
     }
 
-    let Some(state) = get_state(owner) else {
+    let Some(state) = paint_state(owner) else {
         return HBRUSH::default();
     };
 
@@ -626,7 +626,7 @@ pub fn on_erase_background(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) -> LRESU
             let colors = Theme::Dark.colors();
             ensure_dark_brushes(owner, colors);
 
-            let Some(state) = get_state(owner) else {
+            let Some(state) = paint_state(owner) else {
                 return LRESULT(0);
             };
 

@@ -12,6 +12,7 @@ pub(crate) mod keyboard;
 pub(crate) mod layouts;
 pub(crate) mod menu_theme;
 pub(crate) mod mouse;
+mod runtime;
 pub(crate) mod secure_input;
 pub mod state;
 pub(crate) mod tray;
@@ -25,19 +26,18 @@ pub(crate) use hotkey_format::{format_hotkey, format_hotkey_sequence};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{DeleteObject, HFONT, HGDIOBJ, UpdateWindow},
+        Graphics::Gdi::{HFONT, UpdateWindow},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::SetFocus,
+            Input::KeyboardAndMouse::{EnableWindow, SetFocus},
             WindowsAndMessaging::{
-                DefWindowProcW, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW, IsWindow,
-                IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterWindowMessageW,
-                SC_CLOSE, SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
-                SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, WM_APP, WM_CLOSE,
-                WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC,
-                WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_PAINT,
-                WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WS_MAXIMIZEBOX,
-                WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+                DefWindowProcW, FindWindowW, IsWindow, IsWindowVisible, KillTimer, PostMessageW,
+                PostQuitMessage, RegisterWindowMessageW, SC_CLOSE, SC_MINIMIZE, SIZE_MINIMIZED,
+                SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, ShowWindow,
+                WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+                WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY, WM_LBUTTONDOWN,
+                WM_MBUTTONDOWN, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND,
+                WM_TIMER, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
             },
         },
     },
@@ -57,7 +57,6 @@ use windows::Win32::UI::WindowsAndMessaging::{WM_CTLCOLOREDIT, WM_ERASEBKGND};
 use crate::{
     app::{AppState, RuntimeCommand},
     app_identity, config,
-    domain::text::{last_word::autoconvert_last_word, switch_keyboard_layout},
     input::hotkeys::{HotkeyAction, action_from_id},
     platform::{
         ui::{
@@ -129,36 +128,29 @@ fn init_e2e_playground(hwnd: HWND, state: &crate::app::AppState) {
 fn init_e2e_playground(_hwnd: HWND, _state: &crate::app::AppState) {}
 
 pub(crate) fn apply_theme_from_tray(hwnd: HWND, dark: bool) {
-    // Apply visuals immediately.
-    crate::platform::ui::themes::set_window_theme(hwnd, dark);
-
-    // Keep the main window checkbox state in sync, so Apply does not revert it.
-    with_state_mut_do(hwnd, |state| {
-        helpers::set_checkbox(state.checkboxes.theme_dark, dark);
-    });
-
-    // Persist only this setting, do not overwrite other pending UI edits.
-    let mut cfg = config::load().unwrap_or_default();
-    cfg.theme_dark = dark;
-
-    if let Err(e) = config::save(&cfg) {
+    if let Err(e) = config::save_theme(dark) {
         with_state_mut_do(hwnd, |state| {
-            crate::platform::ui::error_notifier::push(
+            ui::error_notifier::push(
                 hwnd,
                 state,
                 T_CONFIG,
-                "Failed to save config",
+                "Could not save theme. Settings unchanged.",
                 &io_to_win(e),
             );
         });
+        return;
+    }
+    if let Some(checkbox) = state::with_state(hwnd, |state| state.checkboxes.theme_dark) {
+        helpers::set_checkbox(checkbox, dark);
+        set_window_theme(hwnd, dark);
     }
 }
 
 fn tray_toggle_hotkey_text(state: &AppState) -> String {
-    let hotkey = if state.active_pause_hotkey_sequence.is_some() {
-        format_hotkey_sequence(state.active_pause_hotkey_sequence)
+    let hotkey = if state.active_hotkey_sequences.pause.is_some() {
+        format_hotkey_sequence(state.active_hotkey_sequences.pause)
     } else {
-        format_hotkey(state.active_pause_hotkey)
+        format_hotkey(state.registrations.pause())
     };
 
     if hotkey == "None" {
@@ -186,8 +178,12 @@ fn refresh_tray_tooltip(hwnd: HWND, state: &AppState) {
         hotkey
     );
 
-    if let Err(e) = crate::platform::win::tray::set_tooltip(hwnd, &tooltip) {
-        tracing::warn!(error = ?e, "tray set_tooltip failed");
+    if let Err(e) = tray::set_presentation(
+        hwnd,
+        state.autoconvert_feature_enabled && state.autoconvert_enabled,
+        tooltip,
+    ) {
+        tracing::warn!(error = ?e, "tray update failed");
     }
 }
 
@@ -226,7 +222,6 @@ fn apply_config_to_ui(
     state: &mut AppState,
     cfg: &config::Config,
 ) -> windows::core::Result<()> {
-    refresh_autostart_checkbox(state)?;
     helpers::set_checkbox(state.checkboxes.start_minimized, cfg.start_minimized);
     helpers::set_checkbox(state.checkboxes.theme_dark, cfg.theme_dark);
     helpers::set_checkbox(
@@ -343,70 +338,36 @@ fn read_ui_to_config(state: &AppState, mut cfg: config::Config) -> config::Confi
     cfg
 }
 
-fn apply_config_runtime(
-    hwnd: HWND,
-    state: &mut AppState,
-    cfg: &config::Config,
-) -> windows::core::Result<()> {
+fn apply_config_runtime(hwnd: HWND, state: &mut AppState, cfg: &config::Config) {
     state.active_hotkey_sequences = crate::app::HotkeySequenceValues::from_config(cfg);
-    state.active_pause_hotkey = cfg.hotkey_pause;
+    state.active_pause_hotkey = cfg
+        .hotkey_pause
+        .filter(|_| cfg.hotkey_pause_sequence.is_none());
     state.active_pause_hotkey_sequence = cfg.hotkey_pause_sequence;
-    let cancelled_deferred_pause =
-        state.set_autoconvert_feature_enabled(cfg.autoconvert_feature_enabled);
-    if cancelled_deferred_pause {
+    if state.deferred_sequence_hotkey.take().is_some() {
         unsafe {
-            let _ = KillTimer(
-                Some(hwnd),
-                crate::platform::win::keyboard::sequence::DEFERRED_SEQUENCE_TIMER_ID,
-            );
+            let _ = KillTimer(Some(hwnd), keyboard::sequence::DEFERRED_SEQUENCE_TIMER_ID);
         }
     }
-
-    state.runtime_chord_capture = crate::app::RuntimeChordCapture::default();
-    state.hotkey_sequence_progress = crate::app::HotkeySequenceProgress::default();
-
-    state.active_switch_layout_sequence = cfg.hotkey_switch_layout_sequence;
-    state.switch_layout_waiting_second = false;
-    state.switch_layout_first_tick_ms = 0;
-
-    ui::error_notifier::report_unit(
-        hwnd,
-        state,
-        T_CONFIG,
-        "Failed to register hotkeys",
-        crate::input::hotkeys::register_from_config(hwnd, cfg),
-    );
-
-    // ВАЖНО: зафиксировать тему в state до любых WM_CTLCOLOR*.
-    // А само применение Visual Styles для чекбоксов делать отложенно на старте.
-    let dark = cfg.theme_dark;
-
-    state.current_theme_dark = dark;
-
-    if unsafe { IsWindowVisible(hwnd).as_bool() } {
-        set_window_theme(hwnd, dark);
-    } else {
-        unsafe {
-            let _ = PostMessageW(
-                Some(hwnd),
-                WM_APP_APPLY_THEME,
-                WPARAM(if dark { 1 } else { 0 }),
-                LPARAM(0),
-            );
-        }
+    state.set_autoconvert_feature_enabled(cfg.autoconvert_feature_enabled);
+    state.runtime_chord_capture = Default::default();
+    state.hotkey_sequence_progress = Default::default();
+    state.pending_runtime_commands.clear();
+    for (name, error) in state.registrations.apply(hwnd, cfg) {
+        ui::error_notifier::push(
+            hwnd,
+            state,
+            T_CONFIG,
+            &format!(
+                "{name}: system hotkey unavailable. Free the shortcut and press Apply to retry."
+            ),
+            &error,
+        );
     }
-
+    state.current_theme_dark = cfg.theme_dark;
     refresh_tray_tooltip(hwnd, state);
-
-    if let Err(e) = crate::platform::win::tray::switch_tray_icon(hwnd, false) {
-        tracing::warn!(error = ?e, "switch_tray_icon failed while applying config");
-    }
-
-    Ok(())
 }
 
-/// Makes the AutoConvert checkbox effective immediately, including every
-/// runtime entry point. The persisted value is still changed only by Apply.
 pub(crate) fn set_autoconvert_feature_enabled_from_ui(
     hwnd: HWND,
     state: &mut AppState,
@@ -422,19 +383,27 @@ pub(crate) fn set_autoconvert_feature_enabled_from_ui(
         }
     }
 
+    if enabled && state.active_hotkey_sequences.pause_conflicts() {
+        state.active_hotkey_sequences.pause = None;
+        ui::error_notifier::push(
+            hwnd,
+            state,
+            T_CONFIG,
+            "AutoConvert toggle conflicts with another shortcut. Choose another combination and press Apply.",
+            &windows::Win32::Foundation::E_INVALIDARG.into(),
+        );
+    }
     let hotkey = enabled.then_some(state.active_pause_hotkey).flatten();
+    let registration = state.registrations.set_pause(hwnd, hotkey);
     ui::error_notifier::report_unit(
         hwnd,
         state,
         T_CONFIG,
-        "Failed to update AutoConvert hotkey",
-        crate::input::hotkeys::register_pause_hotkey(hwnd, hotkey),
+        "Failed to update AutoConvert toggle. Free the shortcut and press Apply to retry.",
+        registration,
     );
 
     refresh_tray_tooltip(hwnd, state);
-    if let Err(e) = crate::platform::win::tray::switch_tray_icon(hwnd, false) {
-        tracing::warn!(error = ?e, "switch_tray_icon failed while toggling AutoConvert feature");
-    }
 }
 
 fn init_font_and_visuals(hwnd: HWND, state: &mut AppState) {
@@ -447,25 +416,6 @@ fn init_font_and_visuals(hwnd: HWND, state: &mut AppState) {
             visuals::apply_modern_look(hwnd, state.font);
         }
     }
-}
-
-macro_rules! startup_or_return0 {
-    ($hwnd:expr, $state:expr, $text:expr, $expr:expr) => {{
-        match $expr {
-            Ok(v) => v,
-            Err(e) => {
-                $crate::platform::ui::error_notifier::push($hwnd, $state, "", $text, &e);
-                on_app_error($hwnd);
-                // `on_create` stores a raw `AppState` pointer in GWLP_USERDATA before
-                // running startup steps. On early return, clear it to avoid leaving
-                // a dangling pointer after local `Box<AppState>` is dropped.
-                unsafe {
-                    SetWindowLongPtrW($hwnd, GWLP_USERDATA, 0);
-                }
-                return LRESULT(0);
-            }
-        }
-    }};
 }
 
 pub fn handle_autostart_toggle(hwnd: HWND, state: &mut AppState) {
@@ -484,108 +434,148 @@ pub fn handle_autostart_toggle(hwnd: HWND, state: &mut AppState) {
     }
 }
 
-/// Loads config and validates it for runtime use.
-///
-/// On invalid config, this function notifies the user and falls back to defaults.
-/// This keeps the application operational even when the config file was edited manually.
-fn load_config_or_default(hwnd: HWND, state: &mut AppState) -> config::Config {
-    config::load()
-        .map_err(|e| {
-            crate::platform::ui::error_notifier::push(
+/// Read once. Even a conflicting legacy profile keeps its non-hotkey settings
+/// and editable values. No fallback is written to disk.
+fn startup_config(hwnd: HWND, state: &mut AppState) -> config::Config {
+    config::load().unwrap_or_else(|e| {
+        ui::error_notifier::push(
+            hwnd,
+            state,
+            T_CONFIG,
+            "Cannot read settings. Using temporary defaults.",
+            &io_to_win(e),
+        );
+        config::Config::default()
+    })
+}
+
+fn unhook(handle: &std::sync::atomic::AtomicIsize) {
+    use windows::Win32::UI::WindowsAndMessaging::{HHOOK, UnhookWindowsHookEx};
+    let raw = handle.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+        }
+    }
+}
+
+fn configure_autostart(hwnd: HWND, state: &mut AppState, result: Result<bool>) {
+    match result {
+        Ok(enabled) => helpers::set_checkbox(state.checkboxes.autostart, enabled),
+        Err(error) => {
+            unsafe {
+                let _ = EnableWindow(state.checkboxes.autostart, false);
+            }
+            ui::error_notifier::push(
                 hwnd,
                 state,
                 T_CONFIG,
-                "Failed to load config, using defaults",
-                &io_to_win(e),
+                "Autostart unavailable. Check your Windows settings.",
+                &error,
             );
-        })
-        .ok()
-        .and_then(|cfg| match cfg.validate_hotkey_sequences() {
-            Ok(()) => Some(cfg),
-            Err(msg) => {
-                let user_text = msg.clone();
-                let source = io_to_win(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
-                crate::platform::ui::error_notifier::push(
-                    hwnd, state, T_CONFIG, &user_text, &source,
-                );
-                None
-            }
-        })
-        .unwrap_or_default()
+        }
+    }
+}
+
+fn read_autostart(
+    migrate: impl FnOnce() -> Result<()>,
+    read: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    migrate().and_then(|_| read())
+}
+
+fn prepare_window(hwnd: HWND, state: &mut AppState) -> Result<config::Config> {
+    ui::create_controls(hwnd, state)?;
+    let cfg = startup_config(hwnd, state);
+    state.start_minimized = cfg.start_minimized;
+    apply_config_to_ui(hwnd, state, &cfg)?;
+    let autostart = read_autostart(autostart::migrate_legacy_shortcut, autostart::is_enabled);
+    configure_autostart(hwnd, state, autostart);
+    let active = match cfg.validate_hotkey_sequences() {
+        Ok(()) => cfg,
+        Err(message) => {
+            let error = io_to_win(std::io::Error::other(message.clone()));
+            ui::error_notifier::push(
+                hwnd,
+                state,
+                T_CONFIG,
+                &format!("Hotkeys disabled until corrected. {message}"),
+                &error,
+            );
+            cfg.without_hotkeys()
+        }
+    };
+    Ok(active)
+}
+
+fn activate_window(hwnd: HWND, state: &mut AppState, active: &config::Config) {
+    apply_config_runtime(hwnd, state, active);
+    init_font_and_visuals(hwnd, state);
+    init_e2e_playground(hwnd, state);
+    #[cfg(debug_assertions)]
+    helpers::debug_startup_notification(hwnd, state);
+}
+
+// Keep the original error. CreateWindowExW does not reliably preserve it
+// across WM_CREATE failure and the ensuing destruction callbacks.
+thread_local! {
+    static STARTUP_FAILURE: std::cell::Cell<Option<windows::core::Error>> = const {std::cell::Cell::new(None)};
+}
+
+fn start_window(
+    hwnd: HWND,
+    prepare: impl FnOnce(&mut AppState) -> Result<config::Config>,
+    install_mouse: impl FnOnce() -> Result<()>,
+    install_keyboard: impl FnOnce() -> Result<()>,
+    activate: impl FnOnce(&mut AppState, &config::Config),
+    cleanup: impl FnOnce(HWND),
+) -> Result<()> {
+    use windows::Win32::Foundation::E_FAIL;
+    if !state::attach(hwnd) {
+        return Err(E_FAIL.into());
+    }
+    let start = || -> Result<()> {
+        let cfg = with_state_mut(hwnd, prepare).ok_or(E_FAIL)??;
+        // A stale journal is unsafe without mouse invalidation. Do not
+        // enable registrations before both hooks have succeeded.
+        install_mouse()?;
+        install_keyboard()?;
+        with_state_mut(hwnd, |s| activate(s, &cfg)).ok_or(E_FAIL)?;
+        Ok(())
+    };
+    let result = start();
+    if result.is_err() && state::detach(hwnd) {
+        cleanup(hwnd);
+    }
+    result
 }
 
 fn on_create(hwnd: HWND) -> LRESULT {
-    let mut state = Box::new(AppState::default());
-
-    // ВАЖНО: state должен быть доступен через get_state/with_state_mut_do
-    // уже во время создания контролов и их первого paint.
-    unsafe {
-        SetWindowLongPtrW(
-            hwnd,
-            GWLP_USERDATA,
-            state.as_mut() as *mut AppState as isize,
-        );
+    if let Err(error) = start_window(
+        hwnd,
+        |s| prepare_window(hwnd, s),
+        mouse::install,
+        || keyboard::install(hwnd),
+        |s, cfg| activate_window(hwnd, s, cfg),
+        cleanup_window,
+    ) {
+        tracing::error!(?error, "window initialization failed");
+        STARTUP_FAILURE.set(Some(error));
+        return LRESULT(-1);
     }
-
-    #[rustfmt::skip]
-    startup_or_return0!(hwnd, &mut state, "Failed to create UI controls", ui::create_controls(hwnd, &mut state));
-    let cfg = load_config_or_default(hwnd, state.as_mut());
-
-    startup_or_return0!(
-        hwnd,
-        &mut state,
-        "Failed to migrate autostart setting",
-        autostart::migrate_legacy_shortcut()
-    );
-
-    state.hotkey_values = crate::app::HotkeyValues::from_config(&cfg);
-    state.active_hotkey_sequences = crate::app::HotkeySequenceValues::from_config(&cfg);
-
-    startup_or_return0!(
-        hwnd,
-        &mut state,
-        "Failed to apply config to UI",
-        apply_config_to_ui(hwnd, state.as_mut(), &cfg)
-    );
-    startup_or_return0!(
-        hwnd,
-        &mut state,
-        "Failed to read autostart state",
-        refresh_autostart_checkbox(state.as_mut())
-    );
-    startup_or_return0!(
-        hwnd,
-        &mut state,
-        "Failed to apply config at runtime",
-        apply_config_runtime(hwnd, state.as_mut(), &cfg)
-    );
-
-    keyboard::install(hwnd, state.as_mut());
-    mouse::install();
-
-    init_font_and_visuals(hwnd, &mut state);
-    init_e2e_playground(hwnd, state.as_ref());
-
-    if let Err(e) = crate::platform::win::tray::ensure_icon(hwnd) {
-        tracing::warn!(error = ?e, "tray ensure_icon failed");
+    if let Some(dark) = state::with_state(hwnd, |s| s.current_theme_dark) {
+        unsafe {
+            if PostMessageW(Some(hwnd), WM_APP_APPLY_THEME, WPARAM(0), LPARAM(0)).is_err() {
+                set_window_theme(hwnd, dark);
+            }
+        }
+        LRESULT(0)
+    } else {
+        LRESULT(-1)
     }
-
-    #[cfg(debug_assertions)]
-    with_state_mut_do(hwnd, |state| {
-        helpers::debug_startup_notification(hwnd, state);
-    });
-
-    // Протекаем Box, чтобы AppState жил столько же, сколько окно.
-    let _ = Box::into_raw(state);
-
-    LRESULT(0)
 }
 
-/// Start the main window and enter the message loop.
-///
-/// This function is called from `main` after the single instance
-/// guard has been acquired. It performs all initialization that
-/// requires unsafe code and returns any error to the caller.
+/// Run the Windows message loop only after the window has an initialized owner.
 pub fn run(start_hidden: bool) -> Result<()> {
     unsafe {
         visuals::init_visuals();
@@ -603,10 +593,12 @@ pub fn run(start_hidden: bool) -> Result<()> {
 
         let (x, y) = helpers::default_window_pos(window_w, window_h);
 
-        let hwnd = create_main_window(class_name, hinstance, style, x, y, window_w, window_h)?;
+        STARTUP_FAILURE.set(None);
+        let hwnd = create_main_window(class_name, hinstance, style, x, y, window_w, window_h)
+            .map_err(|error| STARTUP_FAILURE.take().unwrap_or(error))?;
         set_window_icons(hwnd, hinstance);
 
-        if start_hidden {
+        if start_hidden || state::with_state(hwnd, |s| s.start_minimized).unwrap_or(false) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -632,7 +624,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     match msg {
         WM_CREATE => on_create(hwnd),
         WM_COMMAND => commands::on_command(hwnd, wparam),
-        WM_HOTKEY => on_hotkey(hwnd, wparam),
+        WM_HOTKEY => on_hotkey(hwnd, wparam, lparam),
         WM_TIMER => on_timer(hwnd, wparam, lparam),
         WM_PAINT => crate::platform::ui::themes::on_paint(hwnd, wparam, lparam),
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
@@ -663,8 +655,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         //For buttons
         WM_DRAWITEM => on_draw_item(hwnd, wparam, lparam),
         WM_APP_APPLY_THEME => {
-            let dark = wparam.0 != 0;
-            set_window_theme(hwnd, dark);
+            if let Some(dark) = state::with_state(hwnd, |s| s.current_theme_dark) {
+                set_window_theme(hwnd, dark);
+            }
             LRESULT(0)
         }
 
@@ -697,7 +690,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        WM_NCDESTROY => unsafe { on_ncdestroy(hwnd) },
+        WM_NCDESTROY => on_ncdestroy(hwnd),
 
         crate::platform::ui::notify::WM_APP_NOTIFY => {
             on_wm_app_notify(hwnd);
@@ -711,27 +704,12 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
 
-        crate::platform::ui::error_notifier::WM_APP_AUTOCONVERT => {
-            if crate::input::ring_buffer::last_token_autoconverted() {
-                return LRESULT(0);
-            }
-
-            with_state_mut_do(hwnd, |state| {
-                if state.autoconvert_feature_enabled && state.autoconvert_enabled {
-                    enqueue_runtime_command(hwnd, state, RuntimeCommand::AutoconvertLastWord);
-                }
-            });
-
-            LRESULT(0)
-        }
-
         WM_APP_RUN_RUNTIME_COMMAND => {
-            with_state_mut_do(hwnd, |state| {
-                process_next_runtime_command(hwnd, state);
-            });
+            runtime::process_next(hwnd);
             LRESULT(0)
         }
 
+        tray::WM_APP_RESTORE_TRAY => LRESULT(isize::from(tray::restore(hwnd).is_ok())),
         WM_APP_TRAY => tray_dispatch::handle_tray_message(hwnd, wparam, lparam),
 
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -791,63 +769,45 @@ fn build_and_save_config_from_ui(
     Ok(cfg)
 }
 
-/// Applies configuration changes requested by the UI.
-///
-/// Architectural boundary:
-/// This handler is a UI boundary. It coordinates:
-/// - persistence (load, merge, save)
-/// - runtime application of the new config
-/// - updating the UI to reflect the saved config
-///
-/// All user notifications are emitted here. Lower level helpers return `Result` only.
-fn handle_apply(hwnd: HWND, state: &mut AppState) {
-    let cfg = match build_and_save_config_from_ui(state) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            e.notify(hwnd, state);
-            return;
-        }
-    };
-
-    let apply_runtime = apply_config_runtime(hwnd, state, &cfg);
-    ui::error_notifier::report_unit(
-        hwnd,
-        state,
-        T_CONFIG,
-        "Failed to apply config at runtime",
-        apply_runtime,
-    );
-
-    let apply_ui = apply_config_to_ui(hwnd, state, &cfg);
-    ui::error_notifier::report_unit(
-        hwnd,
-        state,
-        T_UI,
-        "Failed to update UI from config",
-        apply_ui,
-    );
+fn apply_profile(hwnd: HWND, cfg: &config::Config) {
+    let applied = with_state_mut(hwnd, |state| {
+        apply_config_runtime(hwnd, state, cfg);
+        let result = apply_config_to_ui(hwnd, state, cfg);
+        ui::error_notifier::report_unit(
+            hwnd,
+            state,
+            T_UI,
+            "Failed to update UI from config",
+            result,
+        );
+    });
+    if applied.is_some() {
+        // Theme changes synchronously repaint controls and can reenter wndproc.
+        set_window_theme(hwnd, cfg.theme_dark);
+    }
 }
 
-fn handle_cancel(hwnd: HWND, state: &mut AppState) {
-    let cfg = config::load().unwrap_or_default();
+fn handle_apply(hwnd: HWND) {
+    match with_state_mut(hwnd, build_and_save_config_from_ui) {
+        Some(Ok(cfg)) => apply_profile(hwnd, &cfg),
+        Some(Err(error)) => with_state_mut_do(hwnd, |state| error.notify(hwnd, state)),
+        None => {}
+    }
+}
 
-    let apply_runtime = apply_config_runtime(hwnd, state, &cfg);
-    ui::error_notifier::report_unit(
-        hwnd,
-        state,
-        T_CONFIG,
-        "Failed to apply config at runtime",
-        apply_runtime,
-    );
-
-    let apply_ui = apply_config_to_ui(hwnd, state, &cfg);
-    ui::error_notifier::report_unit(
-        hwnd,
-        state,
-        T_UI,
-        "Failed to update UI from config",
-        apply_ui,
-    );
+fn handle_cancel(hwnd: HWND) {
+    match config::load_validated() {
+        Ok(cfg) => apply_profile(hwnd, &cfg),
+        Err(error) => with_state_mut_do(hwnd, |state| {
+            ui::error_notifier::push(
+                hwnd,
+                state,
+                T_CONFIG,
+                "Cannot reload settings. Current settings unchanged.",
+                &io_to_win(error),
+            );
+        }),
+    }
 }
 
 fn show_window_message_id() -> u32 {
@@ -885,36 +845,17 @@ fn show_main_window(hwnd: HWND) {
     }
 }
 
-unsafe fn on_ncdestroy(hwnd: HWND) -> LRESULT {
-    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
-    if p.is_null() {
-        return LRESULT(0);
-    }
-
+fn cleanup_window(hwnd: HWND) {
+    keyboard::uninstall();
+    mouse::uninstall();
+    crate::input::hotkeys::Registrations::remove_all(hwnd);
     remove_icon(hwnd);
+}
 
-    let state = unsafe { &mut *p };
-
-    if !state.font.0.is_null() {
-        let _ = unsafe { DeleteObject(HGDIOBJ(state.font.0)) };
+fn on_ncdestroy(hwnd: HWND) -> LRESULT {
+    if state::detach(hwnd) {
+        cleanup_window(hwnd);
     }
-
-    // Delete cached dark theme brushes
-    if !state.dark_brush_window_bg.0.is_null() {
-        let _ = unsafe { DeleteObject(HGDIOBJ::from(state.dark_brush_window_bg)) };
-        state.dark_brush_window_bg = Default::default();
-    }
-    if !state.dark_brush_control_bg.0.is_null() {
-        let _ = unsafe { DeleteObject(HGDIOBJ::from(state.dark_brush_control_bg)) };
-        state.dark_brush_control_bg = Default::default();
-    }
-    if !state.dark_brush_edit_bg.0.is_null() {
-        let _ = unsafe { DeleteObject(HGDIOBJ::from(state.dark_brush_edit_bg)) };
-        state.dark_brush_edit_bg = Default::default();
-    }
-
-    drop(unsafe { Box::from_raw(p) });
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
     LRESULT(0)
 }
 
@@ -930,173 +871,32 @@ fn handle_pause_toggle(hwnd: HWND, state: &mut AppState) {
     set_autoconvert_enabled_from_tray(hwnd, state, enabled, true);
 }
 
-fn last_word_hotkey_should_try_selection_first(state: &AppState) -> bool {
-    let last_word = state.active_hotkey_sequences.last_word;
-    let selection = state.active_hotkey_sequences.selection;
-    last_word.is_some() && last_word == selection
-}
-
-fn smart_last_word_hotkey_should_try_selection_first(state: &AppState) -> bool {
-    let last_word = state.active_hotkey_sequences.smart_last_word;
-    let selection = state.active_hotkey_sequences.smart_selection;
-    last_word.is_some() && last_word == selection
-}
-
-fn layout_hotkey_shares_sequence_with(
-    state: &AppState,
-    sequence: Option<crate::config::HotkeySequence>,
-) -> bool {
-    let layout = state.active_hotkey_sequences.switch_layout;
-    layout.is_some() && layout == sequence
-}
-
-fn handle_convert_last_word_hotkey(state: &mut AppState) {
-    if last_word_hotkey_should_try_selection_first(state)
-        && crate::domain::text::convert::convert_selection_if_any(state)
-    {
-        return;
-    }
-
-    crate::conversion::convert_last_word(state);
-}
-
-fn handle_smart_convert_last_word_hotkey(state: &mut AppState) {
-    if smart_last_word_hotkey_should_try_selection_first(state)
-        && crate::domain::text::convert::smart_convert_selection_if_any(state)
-    {
-        return;
-    }
-
-    crate::conversion::smart_convert_last_word(state);
-}
-
-fn handle_switch_layout_hotkey(state: &mut AppState) {
-    if layout_hotkey_shares_sequence_with(state, state.active_hotkey_sequences.selection)
-        && crate::domain::text::convert::convert_selection_if_any(state)
-    {
-        return;
-    }
-
-    if layout_hotkey_shares_sequence_with(state, state.active_hotkey_sequences.last_word)
-        && crate::conversion::convert_last_word_if_any(state)
-    {
-        return;
-    }
-
-    let _ = switch_keyboard_layout();
-}
-
-fn execute_runtime_command(hwnd: HWND, state: &mut AppState, command: RuntimeCommand) {
-    let secure_status = secure_input::protect_current_context();
-    if secure_input::blocks_command(secure_status, command) {
-        tracing::trace!(
-            password_field_detected = true,
-            journal_cleared = true,
-            command = secure_input::command_kind(command),
-            "text conversion blocked in secure input context"
-        );
-        return;
-    }
-
-    match command {
-        RuntimeCommand::AutoconvertLastWord => {
-            if state.autoconvert_feature_enabled && state.autoconvert_enabled {
-                autoconvert_last_word(state);
-            }
-        }
-        RuntimeCommand::Hotkey(action) => match action {
-            HotkeyAction::PauseToggle => {
-                if !state.autoconvert_feature_enabled {
-                    return;
-                }
-                tracing::warn!(msg = "autoconvert_toggle", source = "hotkey_pause_toggle");
-                handle_pause_toggle(hwnd, state);
-            }
-            HotkeyAction::ConvertLastWord => handle_convert_last_word_hotkey(state),
-            HotkeyAction::ConvertLastSequence => crate::conversion::convert_last_sequence(state),
-            HotkeyAction::ConvertSelection => crate::conversion::convert_selection(state),
-            HotkeyAction::SmartConvertLastWord => handle_smart_convert_last_word_hotkey(state),
-            HotkeyAction::SmartConvertLastSequence => {
-                crate::conversion::smart_convert_last_sequence(state);
-            }
-            HotkeyAction::SmartConvertSelection => {
-                crate::conversion::smart_convert_selection(state)
-            }
-            HotkeyAction::SwitchLayout => handle_switch_layout_hotkey(state),
-        },
-    }
-}
-
-fn enqueue_runtime_command(hwnd: HWND, state: &mut AppState, command: RuntimeCommand) {
-    state.pending_runtime_commands.push_back(command);
-
-    if state.runtime_command_running || state.pending_runtime_commands.len() != 1 {
-        return;
-    }
-
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_APP_RUN_RUNTIME_COMMAND, WPARAM(0), LPARAM(0));
-    }
-}
-
-fn process_next_runtime_command(hwnd: HWND, state: &mut AppState) {
-    if state.runtime_command_running {
-        return;
-    }
-
-    let Some(command) = state.pending_runtime_commands.pop_front() else {
-        return;
-    };
-
-    state.runtime_command_running = true;
-    execute_runtime_command(hwnd, state, command);
-    state.runtime_command_running = false;
-
-    if !state.pending_runtime_commands.is_empty() {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_APP_RUN_RUNTIME_COMMAND, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn hotkey_action_from_wparam(wparam: WPARAM) -> Option<HotkeyAction> {
-    let id = hotkey_id_from_wparam(wparam);
-    action_from_id(id)
+    action_from_id(hotkey_id_from_wparam(wparam))
 }
 
-#[cfg(not(test))]
-fn hotkey_action_from_wparam(wparam: WPARAM) -> Option<HotkeyAction> {
+fn on_hotkey(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let id = hotkey_id_from_wparam(wparam);
-    action_from_id(id)
-}
-
-fn on_hotkey(hwnd: HWND, wparam: WPARAM) -> LRESULT {
-    let _id = hotkey_id_from_wparam(wparam);
 
     #[cfg(debug_assertions)]
-    crate::utils::helpers::debug_log(&format!("WM_HOTKEY id={_id}"));
+    crate::utils::helpers::debug_log(&format!("WM_HOTKEY id={id}"));
 
     let Some(action) = hotkey_action_from_wparam(wparam) else {
         return LRESULT(0);
     };
 
     with_state_mut(hwnd, |state| {
-        if action == HotkeyAction::PauseToggle && !state.autoconvert_feature_enabled {
+        if !state.registrations.accepts(id, lparam.0)
+            || (action == HotkeyAction::PauseToggle && !state.autoconvert_feature_enabled)
+        {
             return;
         }
-        enqueue_runtime_command(hwnd, state, RuntimeCommand::Hotkey(action));
-    });
-
-    LRESULT(0)
-}
-
-/// Handles `WM_APP_ERROR` by draining and presenting a single queued UI error.
-///
-/// Returns `LRESULT(0)` to satisfy the window procedure contract.
-fn on_app_error(hwnd: HWND) -> LRESULT {
-    with_state_mut_do(hwnd, |state| {
-        drain_one_and_present(hwnd, state);
+        runtime::enqueue(
+            hwnd,
+            state,
+            RuntimeCommand::Hotkey(action),
+            crate::app::TriggerStamp::capture(),
+        );
     });
 
     LRESULT(0)
@@ -1110,17 +910,7 @@ fn on_timer(hwnd: HWND, wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
 
     if wparam.0 == crate::platform::win::keyboard::sequence::DEFERRED_SEQUENCE_TIMER_ID {
         with_state_mut_do(hwnd, |state| {
-            if let Err(e) = crate::platform::win::keyboard::sequence::handle_deferred_sequence_timer(
-                hwnd, state,
-            ) {
-                crate::platform::ui::error_notifier::push(
-                    hwnd,
-                    state,
-                    crate::platform::ui::error_notifier::T_UI,
-                    "Hotkey handling failed",
-                    &e,
-                );
-            }
+            keyboard::sequence::handle_deferred_sequence_timer(hwnd, state);
         });
         return LRESULT(0);
     }
@@ -1158,10 +948,6 @@ fn set_autoconvert_enabled_from_tray(
     }
 
     state.autoconvert_enabled = enabled;
-
-    if let Err(e) = crate::platform::win::tray::switch_tray_icon(hwnd, enabled) {
-        tracing::warn!(error = ?e, "switch_tray_icon failed");
-    }
 
     refresh_tray_tooltip(hwnd, state);
 
@@ -1203,6 +989,107 @@ mod tests {
     }
 
     #[test]
+    fn failed_start_releases_the_owner_once_and_allows_restart() {
+        use std::cell::Cell;
+
+        use windows::Win32::Foundation::E_FAIL;
+        let hwnd = HWND(ptr::dangling_mut());
+        for fail_at in 0..=3 {
+            let count = Cell::new(0);
+            let step = || {
+                let stage = count.get();
+                count.set(stage + 1);
+                if stage == fail_at {
+                    Err(E_FAIL.into())
+                } else {
+                    Ok(())
+                }
+            };
+            let cleanup = Cell::new(0);
+            let ready = Cell::new(false);
+            let result = start_window(
+                hwnd,
+                |_| step().map(|()| config::Config::default()),
+                step,
+                step,
+                |_, _| ready.set(true),
+                |window| {
+                    assert!(state::paint_state(window).is_none());
+                    cleanup.set(cleanup.get() + 1);
+                },
+            );
+            assert_eq!(count.get(), (fail_at + 1).min(3));
+            assert_eq!(result.is_ok(), fail_at == 3);
+            assert_eq!(ready.get(), result.is_ok());
+            assert_eq!(cleanup.get(), i32::from(result.is_err()));
+            assert_eq!(state::detach(hwnd), result.is_ok());
+            assert!(!state::detach(hwnd));
+        }
+    }
+
+    #[test]
+    fn unavailable_run_settings_are_independent_of_hook_startup() {
+        use windows::Win32::Foundation::E_FAIL;
+        let hwnd = HWND(ptr::dangling_mut());
+        for migrate_failed in [true, false] {
+            let mut can_edit = true;
+            let result = start_window(
+                hwnd,
+                |_| {
+                    can_edit = read_autostart(
+                        || {
+                            if migrate_failed {
+                                Err(E_FAIL.into())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        || {
+                            assert!(!migrate_failed);
+                            Err(E_FAIL.into())
+                        },
+                    )
+                    .is_ok();
+                    Ok(config::Config::default())
+                },
+                || Ok(()),
+                || Ok(()),
+                |_, _| {},
+                |_| panic!("nonfatal"),
+            );
+            assert!(result.is_ok() && !can_edit);
+            assert!(state::detach(hwnd));
+        }
+    }
+
+    #[test]
+    fn tray_only_advertises_the_available_pause_gesture() {
+        let binding = Some(seq(65));
+        let mut state = AppState {
+            active_pause_hotkey_sequence: binding,
+            ..Default::default()
+        };
+        assert_eq!(tray_toggle_hotkey_text(&state), "not set");
+        state.active_hotkey_sequences.pause = binding;
+        assert_eq!(
+            tray_toggle_hotkey_text(&state),
+            format_hotkey_sequence(binding)
+        );
+    }
+
+    #[test]
+    fn reactivating_pause_checks_the_already_running_sequences() {
+        let mut keys = HotkeySequenceValues {
+            pause: Some(seq(65)),
+            last_word: Some(seq(65)),
+            ..Default::default()
+        };
+        assert!(keys.pause_conflicts());
+        keys.pause = Some(seq(66));
+        assert!(!keys.pause_conflicts());
+    }
+
+    #[test]
     fn last_word_hotkey_tries_selection_first_when_sequences_match() {
         let state = AppState {
             active_hotkey_sequences: HotkeySequenceValues {
@@ -1213,7 +1100,10 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(last_word_hotkey_should_try_selection_first(&state));
+        assert!(runtime::selection_first(
+            &state.active_hotkey_sequences,
+            false
+        ));
     }
 
     #[test]
@@ -1227,7 +1117,10 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(!last_word_hotkey_should_try_selection_first(&state));
+        assert!(!runtime::selection_first(
+            &state.active_hotkey_sequences,
+            false
+        ));
     }
 
     #[test]
@@ -1262,64 +1155,5 @@ mod tests {
 
         let target = hotkey_capture_focus_fallback(hwnd, &state);
         assert_eq!(target, hwnd);
-    }
-
-    #[test]
-    fn enqueue_runtime_command_records_fifo_series() {
-        let mut state = AppState::default();
-
-        enqueue_runtime_command(
-            HWND::default(),
-            &mut state,
-            RuntimeCommand::Hotkey(HotkeyAction::ConvertLastSequence),
-        );
-        enqueue_runtime_command(
-            HWND::default(),
-            &mut state,
-            RuntimeCommand::AutoconvertLastWord,
-        );
-        enqueue_runtime_command(
-            HWND::default(),
-            &mut state,
-            RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord),
-        );
-
-        assert_eq!(
-            state
-                .pending_runtime_commands
-                .iter()
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![
-                RuntimeCommand::Hotkey(HotkeyAction::ConvertLastSequence),
-                RuntimeCommand::AutoconvertLastWord,
-                RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord),
-            ]
-        );
-        assert!(!state.runtime_command_running);
-    }
-
-    #[test]
-    fn enqueue_runtime_command_keeps_items_queued_while_running() {
-        let mut state = AppState {
-            runtime_command_running: true,
-            ..Default::default()
-        };
-
-        enqueue_runtime_command(
-            HWND::default(),
-            &mut state,
-            RuntimeCommand::Hotkey(HotkeyAction::SwitchLayout),
-        );
-
-        assert_eq!(
-            state
-                .pending_runtime_commands
-                .iter()
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![RuntimeCommand::Hotkey(HotkeyAction::SwitchLayout)]
-        );
-        assert!(state.runtime_command_running);
     }
 }

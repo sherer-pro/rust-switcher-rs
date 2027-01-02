@@ -364,11 +364,12 @@ fn duplicates_across_non_adjacent_actions_err() {
 }
 
 #[test]
-fn different_max_gap_is_not_duplicate_current_behavior() {
+fn single_chord_cannot_be_distinguished_by_max_gap() {
     let s1 = seq1_gap(MOD_CONTROL.0, u32::from(b'K'), 200);
     let s2 = seq1_gap(MOD_CONTROL.0, u32::from(b'K'), 400);
 
-    assert_ok(mk_cfg(Some(s1), Some(s2), None, None, None));
+    let error = assert_err(mk_cfg(Some(s1), Some(s2), None, None, None));
+    assert!(error.contains(CONVERT_LAST_WORD) && error.contains(CONVERT_LAST_SEQUENCE));
 }
 
 #[test]

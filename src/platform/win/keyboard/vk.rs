@@ -1,7 +1,7 @@
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
-        MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_MENU,
-        VK_RCONTROL, VK_RMENU, VK_SHIFT,
+        MAPVK_VSC_TO_VK_EX, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MapVirtualKeyW, VK_CONTROL,
+        VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SHIFT,
     },
     WindowsAndMessaging::{
         KBDLLHOOKSTRUCT, LLKHF_EXTENDED, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -46,13 +46,19 @@ pub fn normalize_vk(kb: &KBDLLHOOKSTRUCT) -> u32 {
 }
 
 pub fn mod_bit_for_vk(vk: u32) -> Option<u32> {
-    match vk {
-        0xA2 | 0xA3 => Some(windows::Win32::UI::Input::KeyboardAndMouse::MOD_CONTROL.0),
-        0xA0 | 0xA1 => Some(windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT.0),
-        0xA4 | 0xA5 => Some(windows::Win32::UI::Input::KeyboardAndMouse::MOD_ALT.0),
-        0x5B | 0x5C => Some(windows::Win32::UI::Input::KeyboardAndMouse::MOD_WIN.0),
-        _ => None,
-    }
+    mod_vk_bit_for_vk(vk).map(modifier_flags_for_sides)
+}
+
+pub(super) fn modifier_flags_for_sides(sides: u32) -> u32 {
+    [
+        (config::MODVK_LCTRL | config::MODVK_RCTRL, MOD_CONTROL),
+        (config::MODVK_LSHIFT | config::MODVK_RSHIFT, MOD_SHIFT),
+        (config::MODVK_LALT | config::MODVK_RALT, MOD_ALT),
+        (config::MODVK_LWIN | config::MODVK_RWIN, MOD_WIN),
+    ]
+    .into_iter()
+    .filter(|(mask, _)| sides & mask != 0)
+    .fold(0, |flags, (_, modifier)| flags | modifier.0)
 }
 
 pub fn mod_vk_bit_for_vk(vk: u32) -> Option<u32> {

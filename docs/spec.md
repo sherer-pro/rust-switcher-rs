@@ -5,202 +5,234 @@ It is intended as onboarding documentation and as a reference for expected runti
 
 ## Scope
 
-- Supported OS: Windows (tested on Windows 11)
-- Primary UI: native Win32 window + tray icon
-- Linux: out of scope for runtime support (some parts may compile, but the app is not a supported Linux product)
+Rust Switcher is a native Windows desktop utility. It converts recent input or
+a selection using the keyboard layouts installed on the current system.
+The [manual test plan](windows-11-manual-test-plan.md) and the
+[desktop harness](../scripts/e2e/README.md) describe how to check the behavior
+of a particular editor. They do not certify every Windows control.
 
 ## Core user goals
 
-- Convert text typed in the wrong keyboard layout (RU <-> EN) quickly and reliably.
-- Work without relying on clipboard paste for the main path.
-- Never send `Ctrl+C` to the foreground application (to avoid SIGINT / app-specific semantics).
-- Provide global hotkeys and a lightweight UI for configuration.
+- Correct a word, a sequence or a single-line selection without using the clipboard.
+- Cycle keyboard layouts, combine actions on one gesture and pause automatic correction.
+- Keep text local and avoid acting on a different field after a delay.
 
 ## Terminology
 
-- Convert: map characters between keyboard layouts (RU <-> EN) using the built in mapping table.
-- Selection: currently selected text in the active application.
-- Last word: the last token captured by the keyboard hook input journal.
-- Autoconvert: automatic conversion triggered by typed delimiter characters (for example Space).
-- Autoconvert enabled: runtime flag controlling whether Autoconvert is active.
-  - Important: this flag is NOT persisted in config.
-  - Default on app start: disabled.
+A **layout** is a Windows keyboard layout handle (HKL). Several handles can
+represent the same language with different physical key positions. A **run**
+holds journal text with its origin, kind and layout. The journal tracks a
+caret within recent input. A **group** combines adjacent runs with the same
+source HKL for planning. A **chord** records modifiers and an optional key.
+A hotkey sequence contains one to three chords. Last Sequence refers to
+journal text, independently of how many chords triggered it.
 
 ## High level architecture
 
-- UI boundary (Win32):
-  - Window procedure, message loop, controls
-  - Apply and Cancel logic
-  - Tray icon integration and tray menu actions
-- Input boundary:
-  - Low level keyboard hook (WH_KEYBOARD_LL)
-  - Input journal and ring buffer for tokenization and last word extraction
-  - Hotkey sequences matching
-- Domain logic:
-  - Text conversion, replacement of selection, insertion via SendInput
-- Platform integration:
-  - Global hotkeys are implemented by a hybrid model:
-    - RegisterHotKey for legacy single-chord bindings
-    - WH_KEYBOARD_LL + sequence matcher for hotkey sequences
-  - Keyboard layout switching
-  - Per-user Registry Run autostart entry
-  - Notifications (tray balloon, MessageBox fallback)
-- Persistence:
-  - Config stored under %APPDATA%\RustSwitcher\config.json via confy
+| Owner | Responsibility |
+| --- | --- |
+| [`src/main.rs`](../src/main.rs) and [`src/main_debug.rs`](../src/main_debug.rs) | Both include [`main_body.rs`](../src/main_body.rs). The `rust-switcher-debug` target requires `debug-binary`. Debug assertions select the instance identifiers, profile directory and hook scope. |
+| [`src/lib.rs`](../src/lib.rs) and [`rust-switcher-core`](../crates/rust-switcher-core/src/lib.rs) | The library exposes `core`, the compatibility mapping path, `ring_buffer` and its `input` alias. The core owns the portable mapping. Each binary compiles its own Windows module tree. |
+| [`win.rs`](../src/platform/win.rs), [`state.rs`](../src/platform/win/state.rs), [`app.rs`](../src/app.rs) | The UI thread owns one main window. An HWND selects its thread-local owner. Short, checked borrows grant access to `AppState`. Reentrant painting reads copied brush handles and theme when available. |
+| [`keyboard.rs`](../src/platform/win/keyboard.rs), [`mouse.rs`](../src/platform/win/mouse.rs), [`secure_input.rs`](../src/platform/win/secure_input.rs) | Low-level hooks classify events, detect confirmed password fields and invalidate stale input. Decoding uses [`layout_decode.rs`](../src/input/layout_decode.rs) and keyboard tables. |
+| [`ring_buffer.rs`](../src/input/ring_buffer.rs) and [`input_journal.rs`](../src/input_journal.rs) | The process-local journal owns runs, caret, suffix, capture validity, foreground snapshots and the physical edit counter. The binary adapter exposes operations to conversion code. |
+| [`runtime.rs`](../src/platform/win/runtime.rs) | The window serializes commands. One successful wake or an active handler owns pending work. External providers and input delivery run outside the window-state borrow. |
+| [`multilang.rs`](../src/domain/text/multilang.rs), [`ranking.rs`](../src/domain/text/ranking.rs), [`model_cache.rs`](../src/domain/text/model_cache.rs) | Workers return candidate plans and load local language evidence. The caller decides whether the result still belongs to the field. |
+| [`convert.rs`](../src/domain/text/convert.rs), [`last_word.rs`](../src/domain/text/last_word.rs), [`conversion/input.rs`](../src/conversion/input.rs) | Selection and journal commands prepare separate payloads. The input adapter builds the batch and checks delivery. The journal owner decides whether to commit or restore. |
+
+### Startup and window lifetime
+
+The single-instance guard spans the message loop. A second launch requests
+activation of the existing window. During `WM_CREATE`, controls and startup
+settings are prepared before the mouse and keyboard hooks are installed.
+Failure to initialize controls or either hook aborts window creation. The
+window detaches its state before cleanup. An outer callback can finish using
+its existing owner, and later callbacks cannot acquire it. Exit destroys the
+window. Minimize and Close hide it. Theme repaint, popup menus and destruction
+run outside mutable access to the settings form.
+
+Autostart is the per-user `RustSwitcher` value under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Startup attempts to
+migrate the old Startup-folder shortcut. If migration or reading fails, the
+checkbox is disabled and the other features can start. Changes to this
+checkbox take effect immediately. `--autostart` forces a hidden launch.
+Otherwise `start_minimized` in the startup snapshot determines visibility.
 
 ## Configuration
 
-Config fields (see src/config.rs):
+[`config.rs`](../src/config.rs) reads TOML from a file with the historical
+name `config.json`. [`app_identity.rs`](../src/app_identity.rs) selects
+`%APPDATA%\RustSwitcher\config.json` for release and
+`%APPDATA%\RustSwitcherDebug\config.json` with debug assertions.
+Autostart and the current paused/running state are independent of this file.
 
-- delay_ms: u32 (legacy config field; runtime uses the fixed 100 ms replacement delay)
-- start_minimized: bool
-- theme_dark: bool
-- autoconvert_feature_enabled: bool (defaults to true; enables automatic conversion and its pause hotkey)
+A minimal legacy profile is valid TOML.
 
-Hotkeys (legacy single chord, optional):
-- hotkey_convert_last_word
-- hotkey_convert_selection
-- hotkey_switch_layout
-- hotkey_pause
+```toml
+delay_ms = 100
+```
 
-Hotkey sequences (preferred, optional):
-- hotkey_convert_last_word_sequence
-- hotkey_pause_sequence
-- hotkey_convert_selection_sequence
-- hotkey_switch_layout_sequence
+An explicit removal of the default Last Sequence binding looks like this.
 
-Notes:
-- Autoconvert active/paused state is runtime only and is not stored in config. The feature itself can be disabled persistently with `autoconvert_feature_enabled`.
-- Hotkey fields are shown in read-only edits, but user interaction updates pending sequence values that are applied on Apply. Press Backspace or Delete while a field is focused to clear that binding.
-- Hotkey sequences are validated on save.
+```toml
+delay_ms = 100
+disabled_sequences = ["hotkey_convert_last_sequence_sequence"]
+```
 
-Default bindings (current defaults in code):
-- Convert last word: double tap Left Shift within 1000 ms
-- Convert last sequence: double tap Left Alt within 1000 ms
-- Convert selection: double tap Left Shift within 1000 ms
-- Autoconvert toggle: double tap Right Ctrl within 1000 ms
-- When a double-tap sequence is also a prefix of an enabled triple-tap sequence,
-  the double-tap action is deferred for at most 325 ms after the second tap.
-- Switch keyboard layout: CapsLock
+- A missing file gets a complete default profile. Creation never replaces a
+  concurrent winner. The reader loads the winning file. A missing key in an
+  existing legacy profile follows its own Serde default.
+- `delay_ms` is retained for compatibility. Conversion uses the fixed
+  `CONVERSION_DELAY_MS` of 100 ms. Apply writes this value. New profiles use
+  `start_minimized = false`, `theme_dark = false`, `smarter_hotkeys_enabled = false`
+  and `autoconvert_feature_enabled = true`. AutoConvert starts paused.
+- The five manual and toggle slots have legacy `hotkey_*` values with `mods` and
+  `vk`, plus corresponding `*_sequence` values. Smart slots use sequences.
+  `first`, `second` and `third` carry `mods`, `mods_vks` and optional `vk`.
+  `max_gap_ms` limits the interval between consecutive chords.
+- Four omitted fields inherit a nonempty legacy default. `disabled_sequences`
+  records explicit removal of `hotkey_convert_last_sequence_sequence`,
+  `smart_hotkey_convert_last_word_sequence`,
+  `smart_hotkey_convert_last_sequence_sequence` or
+  `smart_hotkey_convert_selection_sequence`. Unknown names and a named sequence
+  also present in the file are invalid. Older binaries may restore these defaults.
+- Startup uses one snapshot. On read or decode failure it reports temporary
+  defaults and leaves the existing file intact. A decoded profile with
+  conflicting gestures remains editable with bindings suppressed.
+- **Apply** validates the form, writes a complete profile using a same-directory
+  temporary file and atomic replacement, then updates runtime and controls.
+  It can replace an unreadable profile. **Cancel** reloads a validated profile.
+  A failed reload leaves the draft and active settings unchanged. A successful
+  Apply or Cancel clears queued actions and resets AutoConvert to paused.
+- **Change theme** in the tray validates the saved profile and updates only its
+  `theme_dark` value before changing the checkbox and visible theme. Pending
+  edits to other fields survive. TOML formatting and comments can change.
+  Failed writes leave the previous theme in place. See [storage limits](release.md).
 
 ## Actions and behavior
 
-### Convert last word
+### Gesture recognition and execution
 
-Behavior:
-- Converts the last token captured by the input journal.
-- Sleeps for the fixed 100 ms replacement delay before replacement.
-- Replaces only the final run, preserving trailing suffix text.
+A new profile shares double Left Shift between Last Word and Selection.
+Double Left Alt runs Last Sequence, double Right Ctrl toggles AutoConvert
+and Caps Lock switches layouts. Smart Word and Smart Selection share triple
+Left Shift. Smart Sequence uses triple Left Alt. Smart gestures are optional.
+Backspace or Delete clears a focused binding. Apply saves it.
 
-### Convert selection
+[`keyboard/sequence.rs`](../src/platform/win/keyboard/sequence.rs) advances all
+active slots before choosing a completed match. Longer matches win, then
+side-specific modifiers and shorter applicable gaps. The slot order resolves
+ties. `mods_vks = 0` accepts either side. Releasing one side keeps an aggregate
+modifier set while the other side is down. Single chords ignore the gap for
+equality. Only a viable longer prefix delays dispatch, for at most 325 ms.
+Timer failure cancels the pending gesture. An old timer cannot prematurely
+finish a newer gesture.
 
-Algorithm (src/domain/text/convert.rs and selection probes):
-- Probe selection text from the focused control using UI Automation and/or Win32 (Edit/RichEdit) APIs.
-  - No synthetic input is sent.
-  - Clipboard is not touched.
-- Sleep for the fixed 100 ms replacement delay before conversion and replacement.
-- Convert the probed text via mapping.
-- Replace selection by:
-  - Send Delete to remove the selection
-  - Inject Unicode text via SendInput
-  - Attempt to reselect the inserted text within a retry budget
+[`hotkeys.rs`](../src/input/hotkeys.rs) uses `RegisterHotKey` for legacy slots
+without a sequence. It releases old slots before registering new ones.
+A failed slot is reported and stays inactive. Later slots are still attempted.
+Apply retries. A `WM_HOTKEY` must match the registered ID, modifiers and key.
+Saving the file and acquiring an OS shortcut are separate operations.
 
-This intentionally avoids paste via Ctrl+V to reduce interference with application specific paste behavior.
+A gesture keeps the foreground window, focused control, thread, process and
+physical edit generation. The first available event for a system shortcut
+is `WM_HOTKEY`. Hook gestures and delimiter events enqueue directly. One
+`WM_APP_RUN_RUNTIME_COMMAND` runs one item in FIFO order. Failure to post
+cancels the unsignalled queue. A new gesture can schedule a fresh wake.
+A field change, missing target or intervening physical edit cancels text
+work. Programmatic journal updates let Word followed by Sequence use the
+same field. A late worker result cannot send input on its own.
 
-### Convert last sequence
+### Selection and shared gestures
 
-Algorithm (src/domain/text/last_word.rs):
-- Uses the input journal tokenization to determine the last sequence.
-- Sleep for the fixed 100 ms replacement delay before conversion and replacement.
-- Applies an input based replacement strategy (backspace and Unicode injection via SendInput).
-- Clipboard is not used as the primary mechanism.
+[`selection_probe.rs`](../src/domain/text/selection_probe.rs) checks native
+Edit controls via Win32 messages and other external controls via UI Automation.
+The application's own standard Edit can be queried on its UI thread.
+External capture and validation use a bounded worker with a 200 ms request
+timeout. A native message has a 50 ms timeout. A blocked provider can keep
+the worker busy. There is no clipboard or synthetic Copy step.
 
-### Switch keyboard layout
+A single-line selection may contain up to 512 characters. Before replacement
+the caller verifies the target, range and text again. `Absent` covers no
+selection and explicitly unsupported UIA text patterns. It permits the next
+shared action. `Blocked` covers unreadable, stale, oversized or ambiguous
+results and stops fallback. A selection that was found but cannot be converted
+also stops fallback.
 
-Switches keyboard layout (Windows) for the current thread using the platform API.
+A shared shortcut tries Selection, then Last Word, then Switch Layout, skipping
+unbound actions. Smart Selection can share with Smart Last Word. A confirmed
+password field clears the active journal, cached text and decoder composition.
+It suppresses text commands. Even a shared Switch Layout goes directly to the
+layout request. Pause remains available. `Unknown` retains the existing
+best-effort detection policy. See [privacy limits](../PRIVACY.md).
 
-`Switch keyboard layout` may use the same sequence as `Convert last word` and
-`Convert selection`. For a shared sequence, Rust Switcher handles the actions
-in this order: selected text, then a word on the current line, then a plain
-layout switch when there is no text to convert.
+### Journal and planning
 
-### Autoconvert
+The journal holds up to 4,096 characters. A dropped prefix, pending dead key
+or missed input can prevent a replacement. A continuous focus identity
+tolerates caret movement. Returning after a gap requires the cached field and
+caret signature within the two-minute cache lifetime. An edit with unknown
+focus invalidates potentially affected snapshots. Mouse clicks and scrolling
+invalidate the active journal.
 
-- The low level keyboard hook maintains a ring buffer of recent tokens.
-- When a trigger delimiter is typed, the hook posts a window message (WM_APP_AUTOCONVERT).
-- The UI thread handles WM_APP_AUTOCONVERT and calls autoconvert_last_word only when Autoconvert enabled is true.
-- A guard prevents double conversion of the same token.
+[`layout_list.rs`](../src/platform/win/layout_list.rs) reads HKLs in Windows
+order. [`layouts.rs`](../src/platform/win/layouts.rs) filters null handles,
+legacy IMEs and duplicates for conversion. The decoder applies its own
+preparation policy. Switch Layout cycles the raw order and posts
+`WM_INPUTLANGCHANGEREQUEST` to the captured foreground window.
 
-### Autoconvert toggle
+| Policy | Decision |
+| --- | --- |
+| Manual | Translate physical key positions. With a known source and ambiguous evidence, take the next usable layout. A letter selection can predate the current layout, so the planner considers multiple sources. |
+| Smart | Compare translations with the original in installed languages. Preserve a plausible original. |
+| Automatic | Apply stricter ranking and minimum word length after whitespace or punctuation immediately following a non-space character. The feature must be available, running and the token eligible. |
 
-- The toggle hotkey flips runtime Autoconvert enabled.
-- Disabling AutoConvert makes its pause hotkey unavailable and prevents automatic conversions until it is enabled again.
-- Autoconvert enabled default is disabled on app start.
-- Toggling shows an informational tray balloon.
-- Tray double click triggers the same toggle.
+An input group with an unavailable source cancels the entire native plan.
+For Smart and Automatic, a source group or candidate beyond the 512-character
+scoring budget also cancels it. Manual journal commands can convert longer
+groups. The final group, including a preserved group, determines the target
+layout. The ordered supported HKLs are checked again before sending.
+The portable EN/RU mapping remains a compatibility path for explicit
+non-native runs. Windows capture retains the full HKL.
 
-## UI
+Ranking uses local n-gram models. English and Russian are embedded. Additional
+files are checked against the local catalog by size and SHA-256. A failed
+lookup can be retried after five minutes. The application does not fetch models.
+See [keyboard language support](../README.md#keyboard-languages).
 
-Native Win32 UI with a single window and two group sections (custom painted frames):
+### Delivery and recovery
 
-### Settings group
-- Autostart (checkbox)
-- Start minimized (checkbox)
-- Theme dark (checkbox)
-- Smarter hotkeys (checkbox)
-- Enable AutoConvert (checkbox; disables the Autoconvert pause field when off)
-
-### Hotkeys group
-- Read only displays for:
-  - Convert last word
-  - Convert last sequence
-  - Convert selection (sequence)
-  - Autoconvert pause
-  - Switch layout (sequence)
-
-Buttons:
-- Apply: persists config and applies theme changes immediately
-- Cancel: reloads config from disk and applies it to UI and runtime (including theme)
-- Exit: closes the application
-
-Note: there is currently no dedicated GitHub/"Report issue" button in the shipped UI.
-
-Theme behavior:
-- Theme can be changed from UI checkbox + Apply.
-- Theme can also be changed from tray menu.
-- Tray theme switch persists theme_dark into config immediately (without overwriting other pending UI edits).
+After the conversion delay the command checks its target before using journal
+data. The input boundary checks again before `SendInput`. Replacement and
+selection restoration use one batch. Own injected events bypass the hook.
+A rejected or cancelled journal edit can restore the original payload only
+while it still belongs to the same target. A short write invalidates the
+affected history and never retries the replacement. If Shift-down was
+accepted without its release, a separate key-up is attempted. A complete
+journal batch commits runs once before requesting layout activation.
+Acceptance of events cannot confirm the final text, caret or HKL in the
+receiving application. Focus can still change after the last check.
 
 ## Tray icon
 
-- A tray icon is always added via Shell_NotifyIconW.
-- Right click shows a context menu:
-  - Toggle autoconvert
-  - Show or Hide (toggles window visibility)
-  - Change theme
-  - Exit
-- Left click is implemented:
-  - Single click toggles window visibility (debounced with a timer to distinguish it from double click).
-- Double click is implemented:
-  - Toggles autoconvert.
-
-## Autostart
-
-- Implemented through the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-  registry key.
-- The `RustSwitcher` value starts the current executable with `--autostart`.
-- A legacy Startup-folder shortcut is migrated on first launch of this version.
-
-Persistence note:
-- Autostart is NOT stored in config.json.
-- The UI checkbox reflects the current Registry Run value.
-- Toggling the checkbox creates or deletes the Registry value immediately.
+Single click toggles visibility after a short timer. Double click toggles
+AutoConvert when enabled. The context menu also offers theme and Exit.
+The window owns one snapshot of icon and tooltip. Resource 2 indicates
+active conversion. Resource 1 indicates pause or a disabled feature.
+A balloon updates notification fields without assigning an icon. If the
+Shell rejects that update, the owner can restore the current snapshot before
+one retry. Destruction removes the snapshot and the icon.
 
 ## Notifications and errors
 
-- Info notifications use tray balloon where possible.
-- Error notifications are queued and drained on the UI thread via a single entry point.
-- Fallback for tray failure is MessageBoxW.
-- Notifications must not block hotkey critical paths.
+[`error_notifier.rs`](../src/platform/ui/error_notifier.rs) queues UI errors
+for `WM_APP_ERROR`. If posting fails it forwards the new error directly to
+[`notify.rs`](../src/platform/ui/notify.rs). That queue suppresses rapid
+duplicates, retains at most 256 items and drains up to 32 at a time through
+`WM_APP_NOTIFY`. [`backend.rs`](../src/platform/ui/notify/backend.rs) hands
+them to the notification worker. Tray toggles can call the balloon path
+directly. A final Shell failure is logged where tracing is active. There is
+no modal fallback or guarantee that Windows displays the notification.
 
 ## Logging
 

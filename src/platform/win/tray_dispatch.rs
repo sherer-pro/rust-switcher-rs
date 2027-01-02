@@ -207,30 +207,30 @@ pub fn handle_tray_message(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESUL
 
             let window_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
 
-            with_state_mut_do(hwnd, |state| {
-                match super::tray::show_tray_context_menu(
-                    hwnd,
-                    window_visible,
+            // TrackPopupMenu pumps messages and can destroy the owner synchronously.
+            let Some((active, enabled, dark)) = super::state::with_state(hwnd, |state| {
+                (
                     state.autoconvert_enabled,
                     state.autoconvert_feature_enabled,
                     state.current_theme_dark,
-                ) {
-                    Ok(action) => match action {
-                        super::tray::TrayMenuAction::None => {}
-                        super::tray::TrayMenuAction::ToggleAutoConvert => {
-                            if let Some(next) = next_autoconvert_state(
-                                state.autoconvert_feature_enabled,
-                                state.autoconvert_enabled,
-                            ) {
-                                super::set_autoconvert_enabled_from_tray(
-                                    hwnd, state, next, false,
-                                );
-                            }
+                )
+            }) else {
+                return LRESULT(0);
+            };
+            match super::tray::show_tray_context_menu(hwnd, window_visible, active, enabled, dark) {
+                Ok(super::tray::TrayMenuAction::None) => {}
+                Ok(super::tray::TrayMenuAction::ToggleAutoConvert) => {
+                    with_state_mut_do(hwnd, |state| {
+                        if let Some(next) = next_autoconvert_state(
+                            state.autoconvert_feature_enabled,
+                            state.autoconvert_enabled,
+                        ) {
+                            super::set_autoconvert_enabled_from_tray(hwnd, state, next, false);
                         }
-                    },
-                    Err(e) => tracing::warn!(error = ?e, "tray menu failed"),
+                    });
                 }
-            });
+                Err(e) => tracing::warn!(error = ?e, "tray menu failed"),
+            }
 
             LRESULT(0)
         }

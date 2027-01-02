@@ -39,7 +39,7 @@ expiry is pruned on context changes rather than by a deletion timer. Multiple
 contexts can retain more than 4,096 characters in total. Memory is not zeroized.
 No journals are serialized or deliberately included in crash dumps.
 
-Settings are stored at `%APPDATA%\RustSwitcher\config.json`; debug builds use
+Settings use TOML at `%APPDATA%\RustSwitcher\config.json`. Debug builds use
 `%APPDATA%\RustSwitcherDebug\config.json`. Autostart uses only the current user's
 `Software\Microsoft\Windows\CurrentVersion\Run` key. Administrator privileges
 are not requested. Keyboard DLL registrations are read from HKLM, not modified.

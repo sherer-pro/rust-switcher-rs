@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
 
 use windows::{
     Win32::{
@@ -34,7 +34,7 @@ const ID_EXIT: u32 = 1001;
 const ID_SHOW_HIDE: u32 = 1002;
 const ID_AUTOCONVERT_TOGGLE: u32 = 1003;
 const ID_CHANGE_THEME: u32 = 1004;
-const DEFAULT_TRAY_TOOLTIP: &str = "Rust Switcher";
+pub(super) const WM_APP_RESTORE_TRAY: u32 = WM_APP + 4;
 
 unsafe fn show_popup_menu_at_cursor(hwnd: HWND, hmenu: HMENU) -> u32 {
     let mut pt = POINT { x: 0, y: 0 };
@@ -67,14 +67,8 @@ unsafe fn toggle_window_visibility(hwnd: HWND, window_visible: bool) {
 }
 
 unsafe fn request_process_exit(hwnd: HWND) -> Result<()> {
-    // Сначала убрать иконку, чтобы Shell перестал слать callbacks.
-    remove_icon(hwnd);
-
-    // Жестко закрыть окно и остановить message loop.
-    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
-    unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
-
-    Ok(())
+    // WM_NCDESTROY is the sole owner of icon and hook cleanup.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) }
 }
 
 fn fill_wide(dst: &mut [u16], s: &str) {
@@ -89,29 +83,33 @@ fn fill_wide(dst: &mut [u16], s: &str) {
     }
 }
 
-fn tray_tooltip_cache() -> &'static Mutex<String> {
-    static CACHE: OnceLock<Mutex<String>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(DEFAULT_TRAY_TOOLTIP.to_string()))
+#[derive(Clone)]
+struct Presentation {
+    hwnd: HWND,
+    resource: u16,
+    tooltip: String,
 }
 
-fn current_tray_tooltip() -> String {
-    match tray_tooltip_cache().lock() {
-        Ok(tooltip) => tooltip.clone(),
-        Err(_) => {
-            tracing::warn!(msg = "tray_tooltip_lock_poisoned_read");
-            DEFAULT_TRAY_TOOLTIP.to_string()
-        }
-    }
+thread_local! {
+    static PRESENTATION: RefCell<Option<Presentation>> = const { RefCell::new(None) };
 }
 
-fn update_cached_tray_tooltip(tooltip: &str) {
-    match tray_tooltip_cache().lock() {
-        Ok(mut cached) => {
-            cached.clear();
-            cached.push_str(tooltip);
-        }
-        Err(_) => tracing::warn!(msg = "tray_tooltip_lock_poisoned_write"),
-    }
+fn snapshot(hwnd: HWND) -> Option<Presentation> {
+    PRESENTATION.with_borrow(|slot| slot.as_ref().filter(|p| p.hwnd == hwnd).cloned())
+}
+
+fn remember(hwnd: HWND, active: bool, tooltip: String) -> Presentation {
+    let desired = Presentation {
+        hwnd,
+        resource: if active { 2 } else { 1 },
+        tooltip,
+    };
+    PRESENTATION.with_borrow_mut(|slot| *slot = Some(desired.clone()));
+    desired
+}
+
+fn forget(hwnd: HWND) -> bool {
+    PRESENTATION.with_borrow_mut(|slot| slot.take_if(|p| p.hwnd == hwnd).is_some())
 }
 
 fn shell_notify(
@@ -131,58 +129,74 @@ fn shell_notify(
     }
 }
 
-pub fn ensure_icon(hwnd: HWND) -> windows::core::Result<()> {
-    unsafe {
-        let mut nid = base_tray_nid(hwnd)?;
-        apply_tray_identity(&mut nid, hwnd)?;
-        add_or_modify_tray_icon(&nid)?;
-        set_tray_version(&mut nid)?;
-        Ok(())
-    }
-}
-
-unsafe fn base_tray_nid(hwnd: HWND) -> windows::core::Result<NOTIFYICONDATAW> {
-    Ok(NOTIFYICONDATAW {
+fn render(
+    desired: &Presentation,
+    load: impl FnOnce(HWND, u16) -> Result<HICON>,
+    mut notify: impl FnMut(NOTIFY_ICON_MESSAGE, &NOTIFYICONDATAW, &str) -> Result<()>,
+) -> Result<()> {
+    let mut nid = NOTIFYICONDATAW {
         cbSize: u32::try_from(core::mem::size_of::<NOTIFYICONDATAW>())?,
-        hWnd: hwnd,
+        hWnd: desired.hwnd,
         uID: TRAY_UID,
+        uCallbackMessage: WM_APP_TRAY,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+        hIcon: load(desired.hwnd, desired.resource)?,
         ..Default::default()
-    })
+    };
+    fill_wide(&mut nid.szTip, &desired.tooltip);
+    if notify(NIM_MODIFY, &nid, "tray update").is_err() {
+        notify(NIM_ADD, &nid, "tray registration")?;
+    }
+    nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    notify(NIM_SETVERSION, &nid, "tray version")
 }
 
-unsafe fn apply_tray_identity(nid: &mut NOTIFYICONDATAW, hwnd: HWND) -> windows::core::Result<()> {
-    nid.uCallbackMessage = WM_APP_TRAY;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+pub(super) fn set_presentation(hwnd: HWND, active: bool, tooltip: String) -> Result<()> {
+    render(&remember(hwnd, active, tooltip), load_icon, shell_notify)
+}
 
-    nid.hIcon = unsafe { default_icon(hwnd) }?;
-    fill_wide(&mut nid.szTip, &current_tray_tooltip());
+pub(super) fn restore(hwnd: HWND) -> Result<()> {
+    let desired = snapshot(hwnd)
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    render(&desired, load_icon, shell_notify)
+}
 
+// Only the owner thread may register the icon. A queued worker cannot
+// resurrect it after shutdown or restore an out-of-date resource.
+fn request_restore(hwnd: HWND) -> Result<()> {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW},
+    };
+    let mut restored = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_APP_RESTORE_TRAY,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            500,
+            Some(&raw mut restored),
+        )
+    };
+    if sent.0 == 0 || restored == 0 {
+        return Err(windows::Win32::Foundation::E_FAIL.into());
+    }
     Ok(())
 }
 
-unsafe fn add_or_modify_tray_icon(nid: &NOTIFYICONDATAW) -> windows::core::Result<()> {
-    if unsafe { Shell_NotifyIconW(NIM_ADD, &raw const *nid).as_bool() } {
-        return Ok(());
+fn send_balloon(
+    nid: &NOTIFYICONDATAW,
+    what: &str,
+    mut notify: impl FnMut(NOTIFY_ICON_MESSAGE, &NOTIFYICONDATAW, &str) -> Result<()>,
+    recover: impl FnOnce(HWND) -> Result<()>,
+) -> Result<()> {
+    if notify(NIM_MODIFY, nid, what).is_err() {
+        recover(nid.hWnd)?;
+        notify(NIM_MODIFY, nid, what)?;
     }
-
-    shell_notify(
-        NIM_MODIFY,
-        nid,
-        "ensure_icon: NIM_MODIFY after NIM_ADD failure",
-    )
-}
-
-unsafe fn set_tray_version(nid: &mut NOTIFYICONDATAW) -> windows::core::Result<()> {
-    nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-
-    if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const *nid).as_bool() } {
-        Ok(())
-    } else {
-        Err(windows::core::Error::new(
-            windows::core::HRESULT(0x8000_4005_u32.cast_signed()),
-            "Shell_NotifyIconW returned FALSE: ensure_icon NIM_SETVERSION",
-        ))
-    }
+    Ok(())
 }
 
 fn balloon_common(
@@ -257,7 +271,7 @@ fn balloon_common(
         g.last_at = Some(now);
     }
 
-    ensure_icon(hwnd)?;
+    drop(guard);
 
     let mut nid = NOTIFYICONDATAW {
         cbSize: u32::try_from(core::mem::size_of::<NOTIFYICONDATAW>())?,
@@ -274,15 +288,7 @@ fn balloon_common(
     fill_wide(&mut nid.szInfoTitle, title);
     fill_wide(&mut nid.szInfo, text);
 
-    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid).as_bool() } {
-        tracing::debug!(msg = "tray_balloon_shown");
-        return Ok(());
-    }
-
-    remove_icon(hwnd);
-    ensure_icon(hwnd)?;
-
-    shell_notify(NIM_MODIFY, &nid, what)
+    send_balloon(&nid, what, shell_notify, request_restore)
 }
 
 pub fn balloon_error(hwnd: HWND, title: &str, text: &str) -> windows::core::Result<()> {
@@ -293,96 +299,26 @@ pub fn balloon_info(hwnd: HWND, title: &str, text: &str) -> windows::core::Resul
     balloon_common(hwnd, title, text, NIIF_INFO.0, "balloon_info: NIM_MODIFY")
 }
 
-pub fn set_tooltip(hwnd: HWND, tooltip: &str) -> windows::core::Result<()> {
-    update_cached_tray_tooltip(tooltip);
-
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: u32::try_from(core::mem::size_of::<NOTIFYICONDATAW>())?,
-        hWnd: hwnd,
-        uID: TRAY_UID,
-        ..Default::default()
-    };
-
-    nid.uFlags = NIF_TIP | NIF_SHOWTIP;
-    fill_wide(&mut nid.szTip, &current_tray_tooltip());
-
-    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid).as_bool() } {
-        return Ok(());
-    }
-
-    ensure_icon(hwnd)
-}
-
-pub fn switch_tray_icon(hwnd: HWND, use_green: bool) -> windows::core::Result<()> {
-    unsafe {
-        let icon = if use_green {
-            green_icon(hwnd)?
-        } else {
-            default_icon(hwnd)?
-        };
-
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: u32::try_from(core::mem::size_of::<NOTIFYICONDATAW>())?,
-            hWnd: hwnd,
-            uID: TRAY_UID,
-            ..Default::default()
-        };
-
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-        nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = icon;
-        fill_wide(&mut nid.szTip, &current_tray_tooltip());
-
-        if Shell_NotifyIconW(NIM_MODIFY, &raw const nid).as_bool() {
-            return Ok(());
-        }
-
-        remove_icon(hwnd);
-        ensure_icon(hwnd)?;
-        shell_notify(NIM_MODIFY, &nid, "switch_tray_icon")
-    }
-}
-
-unsafe fn window_hinstance(hwnd: HWND) -> HINSTANCE {
+fn load_icon(hwnd: HWND, resource: u16) -> Result<HICON> {
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) };
-    HINSTANCE(raw as *mut core::ffi::c_void)
-}
-
-unsafe fn green_icon(hwnd: HWND) -> windows::core::Result<HICON> {
-    let hinst = unsafe { window_hinstance(hwnd) };
-
-    let h = unsafe {
+    let hinst = HINSTANCE(raw as *mut core::ffi::c_void);
+    let handle = unsafe {
         LoadImageW(
             Some(hinst),
-            make_int_resource(2),
+            make_int_resource(resource),
             IMAGE_ICON,
             0,
             0,
             LR_SHARED,
         )
     }?;
-
-    Ok(HICON(h.0))
-}
-
-unsafe fn default_icon(hwnd: HWND) -> windows::core::Result<HICON> {
-    let hinst = unsafe { window_hinstance(hwnd) };
-
-    let h = unsafe {
-        LoadImageW(
-            Some(hinst),
-            make_int_resource(1),
-            IMAGE_ICON,
-            0,
-            0,
-            LR_SHARED,
-        )
-    }?;
-
-    Ok(HICON(h.0))
+    Ok(HICON(handle.0))
 }
 
 pub fn remove_icon(hwnd: HWND) {
+    if !forget(hwnd) {
+        return;
+    }
     unsafe {
         let nid = NOTIFYICONDATAW {
             cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -547,7 +483,9 @@ unsafe fn handle_tray_menu_cmd(
     cmd: u32,
 ) -> Result<TrayMenuAction> {
     match cmd {
-        ID_AUTOCONVERT_TOGGLE if autoconvert_feature_enabled => Ok(TrayMenuAction::ToggleAutoConvert),
+        ID_AUTOCONVERT_TOGGLE if autoconvert_feature_enabled => {
+            Ok(TrayMenuAction::ToggleAutoConvert)
+        }
 
         ID_SHOW_HIDE => {
             unsafe { toggle_window_visibility(hwnd, window_visible) };
@@ -565,5 +503,76 @@ unsafe fn handle_tray_menu_cmd(
         }
 
         _ => Ok(TrayMenuAction::None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::E_FAIL;
+
+    use super::*;
+
+    #[test]
+    fn balloon_recovery_uses_the_current_icon_and_stops_after_exit() -> Result<()> {
+        let hwnd = HWND(std::ptr::dangling_mut());
+        for (active, tip, resource) in [(true, "ON", 2), (false, "OFF", 1)] {
+            remember(hwnd, active, tip.into());
+            let mut trace = Vec::new();
+            let mut calls = 0;
+            let info = NOTIFYICONDATAW {
+                hWnd: hwnd,
+                uFlags: NIF_INFO | NIF_MESSAGE,
+                ..Default::default()
+            };
+            send_balloon(
+                &info,
+                "test",
+                |action, nid, _| {
+                    assert_eq!(action, NIM_MODIFY);
+                    assert!(!nid.uFlags.contains(NIF_ICON));
+                    calls += 1;
+                    if calls == 1 {
+                        Err(E_FAIL.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |window| {
+                    let p = snapshot(window).ok_or(E_FAIL)?;
+                    render(
+                        &p,
+                        |_, id| {
+                            assert_eq!(id, resource);
+                            Ok(HICON::default())
+                        },
+                        |action, nid, _| {
+                            assert!(nid.uFlags.contains(NIF_ICON | NIF_TIP));
+                            assert_eq!(
+                                &nid.szTip[..tip.len()],
+                                tip.encode_utf16().collect::<Vec<_>>()
+                            );
+                            trace.push(action);
+                            if action == NIM_MODIFY {
+                                Err(E_FAIL.into())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                },
+            )?;
+            assert_eq!(trace, [NIM_MODIFY, NIM_ADD, NIM_SETVERSION]);
+            assert_eq!(calls, 2);
+            send_balloon(
+                &info,
+                "test",
+                |_, _, _| Ok(()),
+                |_| panic!("unexpected restore"),
+            )?;
+        }
+        assert!(forget(hwnd));
+        assert!(!forget(hwnd));
+        assert!(restore(hwnd).is_err());
+        Ok(())
     }
 }

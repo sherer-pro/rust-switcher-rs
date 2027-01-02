@@ -34,6 +34,24 @@ pub(super) struct Plan {
     pub text: String,
     pub target: LayoutId,
     pub runs: Vec<InputRun>,
+    installed: Vec<LayoutId>,
+}
+
+impl Plan {
+    // Both availability and order affect the decision (especially the manual cycle).
+    pub(super) fn layouts_are_current(&self) -> bool {
+        self.installed == layouts::installed_layouts()
+    }
+}
+
+struct Translation {
+    text: String,
+    target: LayoutId,
+}
+
+enum TextDecision {
+    Replace(Translation),
+    Preserve,
 }
 
 enum Request {
@@ -129,7 +147,31 @@ fn plan_text_before(
     installed: &[LayoutId],
     deadline: Instant,
 ) -> Option<Plan> {
+    let TextDecision::Replace(chosen) = decide_text(text, source, policy, installed, deadline)?
+    else {
+        return None;
+    };
+    Some(Plan {
+        text: chosen.text,
+        target: chosen.target,
+        runs: Vec::new(),
+        installed: installed.to_vec(),
+    })
+}
+
+// None means the input could not be evaluated. Only a valid, evaluated group
+// may be preserved while another group in the same journal command changes.
+fn decide_text(
+    text: &str,
+    source: Option<LayoutId>,
+    policy: Policy,
+    installed: &[LayoutId],
+    deadline: Instant,
+) -> Option<TextDecision> {
     if text.is_empty() || installed.len() < 2 {
+        return None;
+    }
+    if policy != Policy::Manual && !ranking::fits_scoring_budget(text) {
         return None;
     }
     let known_source = source.filter(|layout| installed.contains(layout));
@@ -152,9 +194,12 @@ fn plan_text_before(
             let Some(converted) = layouts::convert_text(text, source, target) else {
                 continue;
             };
+            if policy != Policy::Manual && !ranking::fits_scoring_budget(&converted) {
+                return None;
+            }
             if plans
                 .iter()
-                .any(|plan: &Plan| plan.target == target && plan.text == converted)
+                .any(|plan: &Translation| plan.target == target && plan.text == converted)
             {
                 continue;
             }
@@ -162,14 +207,13 @@ fn plan_text_before(
                 text: converted.clone(),
                 language: layouts::language_tag(target),
             });
-            plans.push(Plan {
+            plans.push(Translation {
                 text: converted,
                 target,
-                runs: Vec::new(),
             });
         }
     }
-    if plans.is_empty() {
+    if plans.is_empty() || Instant::now() >= deadline {
         return None;
     }
     if policy == Policy::Manual
@@ -191,7 +235,7 @@ fn plan_text_before(
         });
     }
     if policy == Policy::Manual && plans.len() == 1 {
-        return plans.pop();
+        return plans.pop().map(TextDecision::Replace);
     }
     let converted_count = plans.len();
     if policy != Policy::Manual {
@@ -214,11 +258,14 @@ fn plan_text_before(
             if index < converted_count
                 && (policy == Policy::Manual || plans[index].text != text) =>
         {
-            Some(plans.swap_remove(index))
+            Some(TextDecision::Replace(plans.swap_remove(index)))
         }
         // Explicit commands have a deterministic fallback, including punctuation.
         // Ambiguous automatic/smart requests leave the original untouched.
-        None if policy == Policy::Manual && known_source.is_some() => Some(plans.remove(0)),
+        None if policy == Policy::Manual && known_source.is_some() => {
+            Some(TextDecision::Replace(plans.remove(0)))
+        }
+        _ if policy != Policy::Manual => Some(TextDecision::Preserve),
         _ => None,
     }
 }
@@ -234,6 +281,20 @@ fn plan_runs_before(
     installed: &[LayoutId],
     deadline: Instant,
 ) -> Option<Plan> {
+    plan_groups(runs, installed, |text, source| {
+        decide_text(text, Some(source), policy, installed, deadline)
+    })
+}
+
+fn plan_groups(
+    runs: &[InputRun],
+    installed: &[LayoutId],
+    mut decide: impl FnMut(&str, LayoutId) -> Option<TextDecision>,
+) -> Option<Plan> {
+    let unavailable = |run: &InputRun| !matches!(run.layout, LayoutTag::Native(raw) if installed.contains(&LayoutId(raw)));
+    if runs.iter().any(unavailable) {
+        return None;
+    }
     let mut result = Vec::with_capacity(runs.len());
     let mut planned = false;
     let mut start = 0;
@@ -252,18 +313,16 @@ fn plan_runs_before(
             .iter()
             .map(|run| run.text.as_str())
             .collect();
-        if let Some(plan) = plan_text_before(&text, Some(source), policy, installed, deadline) {
-            result.extend(segment_result(&plan.text, plan.target));
-            planned = true;
-        } else {
-            if policy == Policy::Manual {
-                return None;
+        match decide(&text, source)? {
+            TextDecision::Replace(plan) => {
+                result.extend(segment_result(&plan.text, plan.target));
+                planned = true;
             }
-            result.extend_from_slice(&runs[start..end]);
+            TextDecision::Preserve => result.extend_from_slice(&runs[start..end]),
         }
         start = end;
     }
-    if !planned {
+    if !planned || result.iter().any(unavailable) {
         return None;
     }
     // If a smart conversion preserves a correct final group, subsequent typing
@@ -275,6 +334,7 @@ fn plan_runs_before(
         text: result.iter().map(|run| run.text.as_str()).collect(),
         target: LayoutId(target),
         runs: result,
+        installed: installed.to_vec(),
     })
 }
 

@@ -7,8 +7,6 @@ use std::{
     time::Duration,
 };
 
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-
 use super::{
     convert::expected_direction_for_foreground_window,
     mapping::{ConversionDirection, conversion_direction_for_text, convert_ru_en_with_direction},
@@ -17,8 +15,8 @@ use super::{
     smart, switch_keyboard_layout, wait_shift_released,
 };
 use crate::{
-    app::AppState,
-    conversion::input::replace_before_caret,
+    conversion::input::{Delivery, replace_before_caret},
+    input::ring_buffer::{finish_extraction, physical_edit_generation},
     input_journal::{InputRun, LayoutTag, RunKind, RunOrigin},
     platform::win::layouts,
 };
@@ -70,36 +68,30 @@ fn convert_sequence_runs(runs: &[InputRun], mode: DirectionMode) -> String {
 
     out
 }
-pub fn convert_last_word(state: &mut AppState) {
-    let _ = convert_last_word_if_any(state);
+
+pub fn convert_last_word(is_current: impl Fn() -> bool) {
+    let _ = convert_last_word_if_any(is_current);
 }
 
-/// Converts the last word when a current-line word is available.
-///
-/// Returns `true` when a conversion was attempted or deliberately rejected.
-/// Returns `false` only when no word is available at the caret, allowing a
-/// shared layout-switch hotkey to fall back to switching the input layout.
-pub fn convert_last_word_if_any(state: &mut AppState) -> bool {
-    convert_last_word_impl(state, true, DirectionMode::LayoutFirst)
+/// Only a missing current-line word may fall back to the shared layout switch.
+/// A stale or blocked command consumes the hotkey without changing the new field.
+pub fn convert_last_word_if_any(is_current: impl Fn() -> bool) -> bool {
+    convert_last_word_impl(is_current, Policy::Manual)
 }
 
-pub fn convert_last_sequence(state: &mut AppState) {
-    convert_last_sequence_impl(state, true, DirectionMode::LayoutFirst);
+pub fn convert_last_sequence(is_current: impl Fn() -> bool) {
+    convert_last_sequence_impl(is_current, Policy::Manual);
 }
 
-pub fn smart_convert_last_word(state: &mut AppState) {
-    let _ = convert_last_word_impl(state, true, DirectionMode::TextFirst);
+pub fn smart_convert_last_word(is_current: impl Fn() -> bool) {
+    let _ = convert_last_word_impl(is_current, Policy::Smart);
 }
 
-pub fn smart_convert_last_sequence(state: &mut AppState) {
-    convert_last_sequence_impl(state, true, DirectionMode::TextFirst);
+pub fn smart_convert_last_sequence(is_current: impl Fn() -> bool) {
+    convert_last_sequence_impl(is_current, Policy::Smart);
 }
 
-pub fn autoconvert_last_word(state: &mut AppState) {
-    if !foreground_window_alive() {
-        tracing::warn!("foreground window is null");
-        return;
-    }
+pub fn autoconvert_last_word(is_current: impl Fn() -> bool) {
     let _guard = match AutoconvertGuard::try_acquire() {
         Ok(g) => g,
         Err(reason) => {
@@ -107,72 +99,9 @@ pub fn autoconvert_last_word(state: &mut AppState) {
             return;
         }
     };
-    sleep_before_convert(state);
-    if crate::platform::win::secure_input::protect_current_context().is_secure() {
-        return;
-    }
-    let target = FocusTarget::capture();
-    let Some(payload) = take_last_word_payload() else {
-        tracing::trace!("journal: no last word");
-        return;
-    };
-    let mut restore = JournalRestore::new(&payload, target);
-    if matches!(payload.run.layout, LayoutTag::Native(_)) {
-        if payload.suffix_has_newline
-            || payload
-                .run
-                .text
-                .chars()
-                .filter(|ch| ch.is_alphabetic())
-                .count()
-                < MIN_WORD_LEN
-        {
-            return;
-        }
-        let Some(plan) =
-            multilang::plan_runs(std::slice::from_ref(&payload.run), Policy::Automatic)
-        else {
-            return;
-        };
-        if plan.text == payload.run.text || !restore.target_is_current() {
-            return;
-        }
-        if apply_last_word_replacement(&payload, &plan.text, restore.target).is_ok() {
-            crate::input_journal::push_runs(plan.runs);
-            crate::input_journal::push_runs(payload.suffix_runs.iter().cloned());
-            crate::input_journal::mark_last_token_autoconverted();
-            restore.commit();
-            if let Some(target) = restore.target.filter(|target| target.is_current()) {
-                let _ = layouts::activate_layout_for_window(plan.target, target.foreground_hwnd());
-            }
-        }
-        return;
-    }
-    let converted = match autoconvert_candidate(&payload) {
-        Ok(v) => v,
-        Err(reason) => {
-            tracing::trace!(reason = %reason.as_str(), "autoconvert skip: candidate");
-            return;
-        }
-    };
-    let detector = language_detector();
-    if let Err(reason) = should_autoconvert_word(detector, &payload.run.text, &converted) {
-        tracing::trace!(reason = %reason.as_str(), "autoconvert skip: decision");
-        return;
-    }
-    tracing::trace!(word_len = payload.run_len, "autoconvert decision");
-    if let Err(err) = apply_last_word_replacement(&payload, &converted, restore.target) {
-        tracing::warn!(error = %err.as_str(), "autoconvert apply failed");
-        return;
-    }
-    update_journal(&payload, &converted);
-    crate::input_journal::mark_last_token_autoconverted();
-    restore.commit();
-    match switch_keyboard_layout() {
-        Ok(()) => tracing::trace!("layout switched (autoconvert)"),
-        Err(e) => tracing::warn!(error = ?e, "layout switch failed (autoconvert)"),
-    }
+    let _ = convert_last_word_impl(is_current, Policy::Automatic);
 }
+
 #[must_use = "guard must be kept alive to prevent reentry"]
 struct AutoconvertGuard;
 impl AutoconvertGuard {
@@ -188,84 +117,223 @@ impl Drop for AutoconvertGuard {
         AUTOCONVERT_IN_PROGRESS.store(false, Ordering::Release);
     }
 }
-#[must_use = "restore guard must be kept alive until commit"]
-struct JournalRestore<'a> {
-    payload: &'a LastRunPayload,
-    committed: bool,
-    target: Option<FocusTarget>,
+
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    Word(&'a LastRunPayload),
+    Sequence(&'a LastSequencePayload),
 }
-impl<'a> JournalRestore<'a> {
-    fn new(payload: &'a LastRunPayload, target: Option<FocusTarget>) -> Self {
-        Self {
-            payload,
-            committed: false,
-            target,
+
+impl<'a> Payload<'a> {
+    fn runs(self) -> &'a [InputRun] {
+        match self {
+            Self::Word(p) => std::slice::from_ref(&p.run),
+            Self::Sequence(p) => &p.runs,
         }
     }
-    fn commit(&mut self) {
-        self.committed = true;
+
+    fn text(self) -> &'a str {
+        match self {
+            Self::Word(p) => &p.run.text,
+            Self::Sequence(p) => &p.seq_text,
+        }
     }
-    fn target_is_current(&self) -> bool {
-        self.target.is_some_and(FocusTarget::is_current)
+
+    fn write(self, runs: impl IntoIterator<Item = InputRun>) {
+        let (prefix, suffix): (&[InputRun], &[InputRun]) = match self {
+            Self::Word(p) => (&[], &p.suffix_runs),
+            Self::Sequence(p) => (&p.prefix_runs, &p.suffix_runs),
+        };
+        crate::input_journal::push_runs(
+            prefix
+                .iter()
+                .cloned()
+                .chain(runs)
+                .chain(suffix.iter().cloned()),
+        );
     }
-}
-impl Drop for JournalRestore<'_> {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        if self.target.is_some()
-            && crate::platform::win::secure_input::protect_current_context().is_secure()
-        {
-            return;
-        }
-        if self.target.is_some() && !self.target_is_current() {
-            crate::input::ring_buffer::invalidate();
-            return;
-        }
-        restore_journal_original(self.payload);
-        tracing::trace!("autoconvert: journal restored");
+
+    fn replace(self, converted: &str, current: impl FnOnce() -> bool) -> Delivery {
+        let (len, suffix_len, spaces, suffix) = match self {
+            Self::Word(p) => (
+                p.run_len,
+                p.suffix_len,
+                p.suffix_spaces_only,
+                &p.suffix_text,
+            ),
+            Self::Sequence(p) => (
+                p.seq_len,
+                p.suffix_len,
+                p.suffix_spaces_only,
+                &p.suffix_text,
+            ),
+        };
+        replace_before_caret(len, suffix_len, spaces, suffix, converted, current)
     }
 }
 
-#[must_use = "restore guard must be kept alive until commit"]
-struct JournalRestoreSequence<'a> {
-    payload: &'a LastSequencePayload,
-    committed: bool,
-    target: Option<FocusTarget>,
+fn is_secure() -> bool {
+    crate::platform::win::secure_input::protect_current_context().is_secure()
 }
-impl<'a> JournalRestoreSequence<'a> {
-    fn new(payload: &'a LastSequencePayload, target: Option<FocusTarget>) -> Self {
+
+/// Own the extracted runs until one terminal decision. Only a batch that
+/// never started may put the original data back at the same caret.
+#[must_use]
+struct JournalRestore<'a> {
+    payload: Payload<'a>,
+    current: &'a dyn Fn() -> bool,
+    secure: fn() -> bool,
+    generation: u64,
+    pending: bool,
+}
+
+impl<'a> JournalRestore<'a> {
+    fn new(payload: Payload<'a>, current: &'a dyn Fn() -> bool, secure: fn() -> bool) -> Self {
         Self {
             payload,
-            committed: false,
-            target,
+            current,
+            secure,
+            generation: physical_edit_generation(),
+            pending: true,
         }
     }
-    fn commit(&mut self) {
-        self.committed = true;
+
+    fn finish(
+        mut self,
+        delivery: Delivery,
+        policy: Policy,
+        commit: impl FnOnce(),
+        activate: impl FnOnce(),
+    ) {
+        match delivery {
+            Delivery::Cancelled | Delivery::Rejected => {}
+            Delivery::Partial => {
+                self.pending = false;
+                finish_extraction(Some(self.generation), false);
+                tracing::warn!("partial keyboard input, journal discarded");
+            }
+            Delivery::Complete => {
+                self.pending = false;
+                if !finish_extraction(Some(self.generation), (self.current)()) {
+                    return;
+                }
+                commit();
+                if policy == Policy::Automatic {
+                    crate::input_journal::mark_last_token_autoconverted();
+                }
+                if (self.current)() {
+                    activate();
+                }
+            }
+        }
     }
-    fn target_is_current(&self) -> bool {
-        self.target.is_some_and(FocusTarget::is_current)
-    }
-}
-impl Drop for JournalRestoreSequence<'_> {
-    fn drop(&mut self) {
-        if self.committed {
+
+    fn apply(self, target: FocusTarget, policy: Policy) {
+        let payload = self.payload;
+        let runs = payload.runs();
+        if !runs
+            .iter()
+            .any(|run| matches!(run.layout, LayoutTag::Native(_)))
+        {
+            self.apply_legacy(policy);
             return;
         }
-        if self.target.is_some()
-            && crate::platform::win::secure_input::protect_current_context().is_secure()
+        let automatic = policy == Policy::Automatic;
+        if automatic
+            && payload
+                .text()
+                .chars()
+                .filter(|ch| ch.is_alphabetic())
+                .count()
+                < MIN_WORD_LEN
         {
             return;
         }
-        if self.target.is_some() && !self.target_is_current() {
-            crate::input::ring_buffer::invalidate();
+        let Some(plan) = multilang::plan_runs(runs, policy) else {
+            return;
+        };
+        let current = || plan.layouts_are_current() && (self.current)();
+        let delivery = if plan.text == payload.text() {
+            // A manual cycle may change only the layout for unchanged text.
+            if automatic || !current() {
+                return;
+            }
+            Delivery::Complete
+        } else {
+            payload.replace(&plan.text, current)
+        };
+        self.finish(
+            delivery,
+            policy,
+            || payload.write(plan.runs),
+            || {
+                if let Err(error) =
+                    layouts::activate_layout_for_window(plan.target, target.foreground_hwnd())
+                {
+                    tracing::warn!(%error, "layout activation failed after journal commit");
+                }
+            },
+        );
+    }
+
+    // Compatibility for explicitly supplied En/Ru/Unknown runs. Windows
+    // capture and native plans retain the exact HKL instead.
+    fn apply_legacy(self, policy: Policy) {
+        let payload = self.payload;
+        if policy == Policy::Smart && smart::text_looks_correct(payload.text()) {
             return;
         }
-        restore_journal_original_sequence(self.payload);
+        let mode = match policy {
+            Policy::Manual | Policy::Automatic => DirectionMode::LayoutFirst,
+            Policy::Smart => DirectionMode::TextFirst,
+        };
+        let converted = match payload {
+            Payload::Word(p) if policy == Policy::Automatic => {
+                let Ok(candidate) = autoconvert_candidate(p) else {
+                    return;
+                };
+                if let Err(reason) =
+                    should_autoconvert_word(language_detector(), &p.run.text, &candidate)
+                {
+                    tracing::trace!(reason = reason.as_str(), "autoconvert skip: decision");
+                    return;
+                }
+                candidate
+            }
+            Payload::Word(p) => convert_with_mode(&p.run.text, &p.run.layout, mode),
+            Payload::Sequence(p) => convert_sequence_runs(&p.runs, mode),
+        };
+        let delivery = payload.replace(&converted, self.current);
+        self.finish(
+            delivery,
+            policy,
+            || match payload {
+                Payload::Word(p) => update_journal(p, &converted),
+                Payload::Sequence(p) => update_journal_sequence(p, &converted, mode),
+            },
+            || {
+                if let Err(error) = switch_keyboard_layout() {
+                    tracing::warn!(?error, "layout switch failed after journal commit");
+                }
+            },
+        );
     }
 }
+
+impl Drop for JournalRestore<'_> {
+    fn drop(&mut self) {
+        if !self.pending {
+            return;
+        }
+        let restore = (self.current)() && !(self.secure)() && (self.current)();
+        if !finish_extraction(Some(self.generation), restore) {
+            return;
+        }
+        self.payload.write(self.payload.runs().iter().cloned());
+        tracing::trace!("journal restored (original metadata)");
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum SkipReason {
     Reentry,
@@ -358,17 +426,6 @@ fn is_plausible_russian_like_token(s: &str) -> bool {
         }
     }
     max_consonant_run <= 4
-}
-#[derive(Copy, Clone, Debug)]
-enum ApplyError {
-    KeyInjectionFailed,
-}
-impl ApplyError {
-    fn as_str(self) -> &'static str {
-        match self {
-            ApplyError::KeyInjectionFailed => "key_injection_failed",
-        }
-    }
 }
 fn autoconvert_candidate(p: &LastRunPayload) -> Result<String, SkipReason> {
     ensure_no_newline(p)?;
@@ -540,172 +597,53 @@ fn looks_like_cyrillic_word(s: &str) -> bool {
 fn is_cyrillic(ch: char) -> bool {
     ('\u{0400}'..='\u{04FF}').contains(&ch) || ('\u{0500}'..='\u{052F}').contains(&ch)
 }
-fn apply_last_word_replacement(
-    p: &LastRunPayload,
-    converted: &str,
-    target: Option<FocusTarget>,
-) -> Result<(), ApplyError> {
-    if apply_last_word_conversion(p, converted, target) {
-        Ok(())
-    } else {
-        Err(ApplyError::KeyInjectionFailed)
-    }
-}
 
-#[tracing::instrument(level = "trace", skip(state))]
-fn convert_last_word_impl(state: &mut AppState, switch_layout: bool, mode: DirectionMode) -> bool {
-    if !foreground_window_alive() {
-        tracing::warn!("foreground window is null");
-        return true;
+fn prepare_target(is_current: &impl Fn() -> bool, policy: Policy) -> Option<FocusTarget> {
+    let target = FocusTarget::capture()?;
+    if !is_current() || (policy != Policy::Automatic && !wait_shift_released(150)) {
+        return None;
     }
-    if switch_layout && !wait_shift_released(150) {
-        tracing::info!("wait_shift_released returned false");
-        return true;
-    }
-    sleep_before_convert(state);
-    if crate::platform::win::secure_input::protect_current_context().is_secure() {
-        return true;
-    }
-    let target = FocusTarget::capture();
-    let Some(payload) = take_last_word_payload() else {
-        tracing::info!("journal: no last word");
-        return false;
-    };
-    let mut restore = JournalRestore::new(&payload, target);
-    if payload.suffix_has_newline {
-        tracing::trace!("newline present, skipping convert_last_word");
-        return false;
-    }
-    if matches!(payload.run.layout, LayoutTag::Native(_)) {
-        let policy = match mode {
-            DirectionMode::LayoutFirst => Policy::Manual,
-            DirectionMode::TextFirst => Policy::Smart,
-        };
-        let Some(plan) = multilang::plan_runs(std::slice::from_ref(&payload.run), policy) else {
-            return true;
-        };
-        if !restore.target_is_current() {
-            return true;
-        }
-        if plan.text == payload.run.text
-            || apply_last_word_conversion(&payload, &plan.text, restore.target)
-        {
-            crate::input_journal::push_runs(plan.runs);
-            crate::input_journal::push_runs(payload.suffix_runs.iter().cloned());
-            restore.commit();
-            if switch_layout
-                && let Some(target) = restore.target.filter(|target| target.is_current())
-            {
-                let _ = layouts::activate_layout_for_window(plan.target, target.foreground_hwnd());
-            }
-        }
-        return true;
-    }
-    if matches!(mode, DirectionMode::TextFirst) && smart::text_looks_correct(&payload.run.text) {
-        tracing::trace!("smart convert skipped: text already looks correct");
-        return true;
-    }
-    let converted = convert_with_mode(&payload.run.text, &payload.run.layout, mode);
-    tracing::trace!(converted_len = converted.chars().count(), "converted");
-    if apply_last_word_conversion(&payload, &converted, restore.target) {
-        update_journal(&payload, &converted);
-        restore.commit();
-        if switch_layout {
-            match switch_keyboard_layout() {
-                Ok(()) => tracing::trace!("layout switched"),
-                Err(e) => tracing::warn!(error = ?e, "layout switch failed"),
-            }
-        }
-    } else {
-        tracing::warn!("convert apply failed");
-    }
-
-    true
-}
-
-#[tracing::instrument(level = "trace", skip(state))]
-fn convert_last_sequence_impl(state: &mut AppState, switch_layout: bool, mode: DirectionMode) {
-    if !foreground_window_alive() {
-        tracing::warn!("foreground window is null");
-        return;
-    }
-    if switch_layout && !wait_shift_released(150) {
-        tracing::info!("wait_shift_released returned false");
-        return;
-    }
-    sleep_before_convert(state);
-    if crate::platform::win::secure_input::protect_current_context().is_secure() {
-        return;
-    }
-    let target = FocusTarget::capture();
-    let Some(payload) = take_last_sequence_payload() else {
-        tracing::info!("journal: no last sequence");
-        return;
-    };
-    let mut restore = JournalRestoreSequence::new(&payload, target);
-    if payload.suffix_has_newline || payload.seq_has_newline {
-        tracing::trace!("newline present, skipping convert_last_sequence");
-        return;
-    }
-    if payload
-        .runs
-        .iter()
-        .any(|run| matches!(run.layout, LayoutTag::Native(_)))
-    {
-        let policy = match mode {
-            DirectionMode::LayoutFirst => Policy::Manual,
-            DirectionMode::TextFirst => Policy::Smart,
-        };
-        let Some(plan) = multilang::plan_runs(&payload.runs, policy) else {
-            return;
-        };
-        if !restore.target_is_current() {
-            return;
-        }
-        if plan.text == payload.seq_text
-            || apply_last_sequence_conversion(&payload, &plan.text, restore.target)
-        {
-            crate::input_journal::push_runs(payload.prefix_runs.iter().cloned());
-            crate::input_journal::push_runs(plan.runs);
-            crate::input_journal::push_runs(payload.suffix_runs.iter().cloned());
-            restore.commit();
-            if switch_layout
-                && let Some(target) = restore.target.filter(|target| target.is_current())
-            {
-                let _ = layouts::activate_layout_for_window(plan.target, target.foreground_hwnd());
-            }
-        }
-        return;
-    }
-    if matches!(mode, DirectionMode::TextFirst) && smart::text_looks_correct(&payload.seq_text) {
-        tracing::trace!("smart convert skipped: text already looks correct");
-        return;
-    }
-    let converted = convert_sequence_runs(&payload.runs, mode);
-    tracing::trace!(converted_len = converted.chars().count(), "converted");
-    if apply_last_sequence_conversion(&payload, &converted, restore.target) {
-        update_journal_sequence(&payload, &converted, mode);
-        restore.commit();
-        if switch_layout {
-            match switch_keyboard_layout() {
-                Ok(()) => tracing::trace!("layout switched"),
-                Err(e) => tracing::warn!(error = ?e, "layout switch failed"),
-            }
-        }
-    } else {
-        tracing::warn!("convert apply failed");
-    }
-}
-
-fn foreground_window_alive() -> bool {
-    let fg = unsafe { GetForegroundWindow() };
-    !fg.0.is_null()
-}
-fn sleep_before_convert(_state: &AppState) {
     let delay_ms = crate::config::CONVERSION_DELAY_MS;
     tracing::trace!(delay_ms, "sleep before convert");
     thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+    (!is_secure() && target.is_current() && is_current()).then_some(target)
 }
+
+#[tracing::instrument(level = "trace", skip(is_current))]
+fn convert_last_word_impl(is_current: impl Fn() -> bool, policy: Policy) -> bool {
+    let Some(target) = prepare_target(&is_current, policy) else {
+        return true;
+    };
+    let current = || target.is_current() && is_current();
+    let Some(payload) = take_last_word_payload() else {
+        tracing::trace!("journal: no last word");
+        return !current();
+    };
+    let restore = JournalRestore::new(Payload::Word(&payload), &current, is_secure);
+    if payload.suffix_has_newline {
+        return !current();
+    }
+    restore.apply(target, policy);
+    true
+}
+
+#[tracing::instrument(level = "trace", skip(is_current))]
+fn convert_last_sequence_impl(is_current: impl Fn() -> bool, policy: Policy) {
+    let Some(target) = prepare_target(&is_current, policy) else {
+        return;
+    };
+    let Some(payload) = take_last_sequence_payload() else {
+        tracing::trace!("journal: no last sequence");
+        return;
+    };
+    let current = || target.is_current() && is_current();
+    let restore = JournalRestore::new(Payload::Sequence(&payload), &current, is_secure);
+    if payload.suffix_has_newline || payload.seq_has_newline {
+        return;
+    }
+    restore.apply(target, policy);
+}
+
 struct LastRunPayload {
     run: InputRun,
     suffix_runs: Vec<InputRun>,
@@ -723,7 +661,6 @@ struct LastSequencePayload {
     layout: LayoutTag,
     suffix_runs: Vec<InputRun>,
     suffix_text: String,
-    #[cfg_attr(not(test), allow(dead_code))]
     seq_text: String,
     seq_len: usize,
     suffix_len: usize,
@@ -809,57 +746,6 @@ fn take_last_sequence_payload() -> Option<LastSequencePayload> {
     })
 }
 
-fn apply_conversion(
-    core_len: usize,
-    suffix_len: usize,
-    suffix_spaces_only: bool,
-    suffix_text: &str,
-    converted: &str,
-    target: Option<FocusTarget>,
-) -> bool {
-    let Some(target) = target else {
-        return false;
-    };
-    replace_before_caret(
-        core_len,
-        suffix_len,
-        suffix_spaces_only,
-        suffix_text,
-        converted,
-        || target.is_current(),
-    )
-}
-
-fn apply_last_word_conversion(
-    p: &LastRunPayload,
-    converted: &str,
-    target: Option<FocusTarget>,
-) -> bool {
-    apply_conversion(
-        p.run_len,
-        p.suffix_len,
-        p.suffix_spaces_only,
-        &p.suffix_text,
-        converted,
-        target,
-    )
-}
-
-fn apply_last_sequence_conversion(
-    p: &LastSequencePayload,
-    converted: &str,
-    target: Option<FocusTarget>,
-) -> bool {
-    apply_conversion(
-        p.seq_len,
-        p.suffix_len,
-        p.suffix_spaces_only,
-        &p.suffix_text,
-        converted,
-        target,
-    )
-}
-
 fn flipped_layout(layout: LayoutTag) -> LayoutTag {
     match layout {
         LayoutTag::Ru => LayoutTag::En,
@@ -867,17 +753,8 @@ fn flipped_layout(layout: LayoutTag) -> LayoutTag {
         other => other,
     }
 }
-/// Updates the input journal to match what was inserted.
-fn restore_journal_original_sequence(p: &LastSequencePayload) {
-    crate::input_journal::push_runs(p.prefix_runs.iter().cloned());
-    crate::input_journal::push_runs(p.runs.iter().cloned());
-    crate::input_journal::push_runs(p.suffix_runs.iter().cloned());
-    tracing::trace!("journal restored (original sequence metadata)");
-}
-
 fn update_journal_sequence(p: &LastSequencePayload, converted: &str, mode: DirectionMode) {
-    crate::input_journal::push_runs(p.prefix_runs.iter().cloned());
-    crate::input_journal::push_runs(p.runs.iter().map(|run| {
+    Payload::Sequence(p).write(p.runs.iter().map(|run| {
         let text = match run.kind {
             RunKind::Whitespace => run.text.clone(),
             RunKind::Text => convert_with_mode(&run.text, &run.layout, mode),
@@ -896,13 +773,10 @@ fn update_journal_sequence(p: &LastSequencePayload, converted: &str, mode: Direc
             kind: run.kind,
         }
     }));
-    crate::input_journal::push_runs(p.suffix_runs.iter().cloned());
-    tracing::trace!(converted_len = converted.chars().count(), "journal updated (sequence)");
-}
-fn restore_journal_original(p: &LastRunPayload) {
-    crate::input_journal::push_run(p.run.clone());
-    crate::input_journal::push_runs(p.suffix_runs.iter().cloned());
-    tracing::trace!("journal restored (original metadata)");
+    tracing::trace!(
+        converted_len = converted.chars().count(),
+        "journal updated (sequence)"
+    );
 }
 fn update_journal(p: &LastRunPayload, converted: &str) {
     crate::input_journal::push_run(InputRun {
@@ -940,9 +814,15 @@ mod tests {
         ring_buffer::invalidate();
         ring_buffer::push_text("TracePrivacy-48291 ");
         let word = take_last_word_payload().expect("word payload");
-        restore_journal_original(&word);
+        drop(JournalRestore::new(Payload::Word(&word), &|| true, || {
+            false
+        }));
         let sequence = take_last_sequence_payload().expect("sequence payload");
-        update_journal_sequence(&sequence, "ConvertedPrivacy-48291", DirectionMode::LayoutFirst);
+        update_journal_sequence(
+            &sequence,
+            "ConvertedPrivacy-48291",
+            DirectionMode::LayoutFirst,
+        );
 
         assert!(logs_contain("journal extracted run"));
         assert!(logs_contain("journal extracted sequence"));
@@ -1096,6 +976,167 @@ mod tests {
             "should not autoconvert correct Russian word"
         );
     }
+
+    fn native_run(text: &str, hkl: usize, origin: RunOrigin) -> InputRun {
+        InputRun {
+            text: text.into(),
+            layout: LayoutTag::Native(hkl),
+            origin,
+            kind: if text.trim().is_empty() {
+                RunKind::Whitespace
+            } else {
+                RunKind::Text
+            },
+        }
+    }
+
+    #[test]
+    fn unsent_batch_restores_original_only_for_the_same_unprotected_target() {
+        let _guard = test_lock();
+        for delivery in [Delivery::Cancelled, Delivery::Rejected, Delivery::Partial] {
+            for (current, protected) in [(true, false), (false, false), (true, true)] {
+                ring_buffer::invalidate();
+                ring_buffer::push_runs([
+                    native_run("first", 0x10409, RunOrigin::Physical),
+                    native_run(" ", 0x10409, RunOrigin::Physical),
+                    native_run("second", 0x10409, RunOrigin::Physical),
+                    native_run("  ", 0x10409, RunOrigin::Physical),
+                    native_run("tail", 0x10409, RunOrigin::Physical),
+                ]);
+                ring_buffer::test_move_caret_left(4);
+                let before = ring_buffer::runs_snapshot();
+                let payload = take_last_sequence_payload().unwrap();
+                let secure: fn() -> bool = if protected { || true } else { || false };
+                JournalRestore::new(Payload::Sequence(&payload), &|| current, secure).finish(
+                    delivery,
+                    Policy::Manual,
+                    || panic!("unexpected commit"),
+                    || panic!("unexpected activation"),
+                );
+                if current && !protected && delivery != Delivery::Partial {
+                    assert_eq!(ring_buffer::runs_snapshot(), before);
+                    let word = take_last_word_payload().unwrap();
+                    assert_eq!(word.run.text, "second");
+                    assert_eq!(word.suffix_text, "  ");
+                } else {
+                    assert!(ring_buffer::runs_snapshot().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_word_then_sequence_then_word_preserves_metadata_and_order() {
+        let _guard = test_lock();
+        ring_buffer::invalidate();
+        let initial = 0x10409;
+        let alternate = 0x20409;
+        let physical = |text| native_run(text, initial, RunOrigin::Physical);
+        let converted = |text, hkl| native_run(text, hkl, RunOrigin::Programmatic);
+        ring_buffer::push_runs([
+            physical("one"),
+            physical(" "),
+            physical("two"),
+            physical("  "),
+            physical("tail"),
+        ]);
+        ring_buffer::test_move_caret_left(4);
+        let generation = ring_buffer::physical_edit_generation();
+        let current = || generation == ring_buffer::physical_edit_generation();
+        let word = take_last_word_payload().unwrap();
+        let payload = Payload::Word(&word);
+        let activated = std::cell::Cell::new(false);
+        JournalRestore::new(payload, &current, || false).finish(
+            Delivery::Complete,
+            Policy::Automatic,
+            || payload.write([converted("TWO", alternate)]),
+            || {
+                activated.set(true);
+                assert!(ring_buffer::last_token_autoconverted());
+                assert_eq!(
+                    ring_buffer::runs_snapshot(),
+                    [
+                        physical("one"),
+                        physical(" "),
+                        converted("TWO", alternate),
+                        physical("  "),
+                        physical("tail")
+                    ]
+                );
+            },
+        );
+        assert!(activated.get());
+        assert!(current());
+        let seq = take_last_sequence_payload().unwrap();
+        assert_eq!(seq.seq_text, "one TWO");
+        assert_eq!(seq.suffix_text, "  ");
+        let payload = Payload::Sequence(&seq);
+        JournalRestore::new(payload, &current, || false).finish(
+            Delivery::Complete,
+            Policy::Manual,
+            || {
+                payload.write([
+                    converted("ONE", alternate),
+                    converted(" ", alternate),
+                    converted("two", initial),
+                ])
+            },
+            || assert!(current()),
+        );
+        assert_eq!(ring_buffer::runs_snapshot().last(), Some(&physical("tail")));
+        let last = take_last_word_payload().unwrap();
+        assert_eq!(last.run, converted("two", initial));
+        assert_eq!(last.suffix_runs, [physical("  ")]);
+    }
+
+    #[test]
+    fn stale_or_partial_word_never_commits_restores_or_activates() {
+        let _guard = test_lock();
+        ring_buffer::invalidate();
+        for delivery in [Delivery::Complete, Delivery::Partial, Delivery::Rejected] {
+            ring_buffer::push_text("before word ");
+            let payload = take_last_word_payload().unwrap();
+            let current = || delivery == Delivery::Partial;
+            JournalRestore::new(Payload::Word(&payload), &current, || false).finish(
+                delivery,
+                Policy::Automatic,
+                || panic!("unexpected commit"),
+                || panic!("unexpected activation"),
+            );
+            assert!(!ring_buffer::last_token_autoconverted());
+            assert!(ring_buffer::runs_snapshot().is_empty());
+        }
+    }
+
+    #[test]
+    fn interrupted_extraction_preserves_the_new_field_and_its_generation() {
+        let _guard = test_lock();
+        for delivery in [
+            Delivery::Cancelled,
+            Delivery::Rejected,
+            Delivery::Partial,
+            Delivery::Complete,
+        ] {
+            ring_buffer::invalidate();
+            ring_buffer::push_text("old prefix A");
+            let payload = take_last_word_payload().unwrap();
+            let generation = physical_edit_generation();
+            let current = || physical_edit_generation() == generation;
+            let restore = JournalRestore::new(Payload::Word(&payload), &current, || false);
+            ring_buffer::invalidate();
+            ring_buffer::push_text("B");
+            let new_generation = physical_edit_generation();
+            restore.finish(
+                delivery,
+                Policy::Manual,
+                || panic!("stale commit"),
+                || panic!("stale activation"),
+            );
+            assert_eq!(physical_edit_generation(), new_generation);
+            assert_eq!(join_runs_text(&ring_buffer::runs_snapshot()), "B");
+        }
+    }
+
     #[test]
     fn journal_restore_drop_restores_original_metadata() {
         let _guard = test_lock();
@@ -1116,7 +1157,7 @@ mod tests {
         ]);
         let payload = take_last_word_payload().expect("payload expected");
         {
-            let _restore = JournalRestore::new(&payload, None);
+            let _restore = JournalRestore::new(Payload::Word(&payload), &|| true, || false);
         }
         let (restored, restored_suffix) =
             ring_buffer::take_last_layout_run_with_suffix().expect("restored payload expected");

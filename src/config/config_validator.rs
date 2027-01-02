@@ -58,19 +58,16 @@ pub fn find_duplicate_hotkey_sequences(config: &Config) -> Option<String> {
     let duplicates: Vec<_> = sequences
         .iter()
         .enumerate()
-        .filter_map(|(i, (name1, seq1_opt))| {
-            seq1_opt.as_ref().map(|seq1| {
-                sequences.iter().enumerate().skip(i + 1).filter_map(
-                    move |(_j, (name2, seq2_opt))| {
-                        seq2_opt
-                            .as_ref()
-                            .filter(|seq2| seq1 == *seq2 && !is_allowed_duplicate(name1, name2))
-                            .map(|_| (*name1, *name2))
-                    },
-                )
-            })
+        .flat_map(|(i, (name1, seq1_opt))| {
+            sequences
+                .iter()
+                .skip(i + 1)
+                .filter_map(move |(name2, seq2_opt)| {
+                    (super::same_binding(**seq1_opt, **seq2_opt)
+                        && !is_allowed_duplicate(name1, name2))
+                    .then_some((*name1, *name2))
+                })
         })
-        .flatten()
         .collect();
 
     if duplicates.is_empty() {

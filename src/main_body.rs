@@ -18,6 +18,9 @@ mod keyboard_test_fixture;
 #[path = "platform/win/layout_library.rs"]
 mod layout_library;
 #[cfg(windows)]
+#[path = "platform/win/layout_list.rs"]
+mod layout_list;
+#[cfg(windows)]
 #[path = "input/layout_tables.rs"]
 mod layout_tables;
 #[cfg(windows)]
@@ -37,14 +40,7 @@ fn main() -> windows::core::Result<()> {
 
     let autostart_hidden = std::env::args().any(|arg| arg == platform::win::AUTOSTART_ARG);
 
-    let cfg_hidden = config::load()
-        .ok()
-        .map(|c| c.start_minimized)
-        .unwrap_or(false);
-
-    let start_hidden = autostart_hidden || cfg_hidden;
-
-    platform::win::run(start_hidden)
+    platform::win::run(autostart_hidden)
 }
 
 #[cfg(not(windows))]

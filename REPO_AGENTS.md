@@ -4,7 +4,9 @@ This file provides guidance to WARP (warp.dev) when working with code in this re
 
 ## Overview
 
-Rust Switcher is a Windows 11 utility for converting text between Russian (ЙЦУКЕН) and English (QWERTY) keyboard layouts. It's a native Win32 GUI application using the `windows` crate directly (no framework).
+Rust Switcher is a native Win32 application for Windows 11. It converts recent
+input and selections across installed keyboard layouts. The portable core also
+provides the EN/RU mapping. See the [implementation specification](docs/spec.md).
 
 ## Build Commands
 
@@ -69,56 +71,37 @@ Configured in `rustfmt.toml`:
 
 ### Module Structure
 
-```
-src/
-├── main.rs           # Entry point, single-instance guard
-├── app.rs            # AppState struct (all UI state, control handles)
-├── config/           # Config load/save, validation, hotkey definitions
-├── domain/text/      # Core conversion logic
-│   ├── mapping.rs    # RU↔EN character mapping (convert_ru_en_bidirectional)
-│   ├── convert.rs    # Selection conversion, layout switching
-│   └── last_word.rs  # Last-word conversion logic
-├── conversion/       # High-level conversion API
-│   ├── clipboard.rs  # Clipboard operations
-│   └── input.rs      # Input simulation
-├── input/            # Input handling
-│   ├── hotkeys.rs    # Win32 hotkey registration (RegisterHotKey)
-│   └── ring_buffer.rs# Keystroke buffer for last-word tracking
-├── platform/
-│   ├── win/          # Windows implementation
-│   │   ├── window.rs # Window creation, message loop
-│   │   ├── keyboard/ # Keyboard hooks (WH_KEYBOARD_LL)
-│   │   ├── tray.rs   # System tray icon
-│   │   └── ...
-│   └── ui/           # UI components
-│       ├── themes.rs # Light/dark theme support
-│       └── ...
-└── utils/            # Helpers, tracing setup
-```
+- `src/main.rs` and `src/main_debug.rs` include `src/main_body.rs`. The entry
+  point owns single-instance startup. `src/lib.rs` exposes the portable core
+  and journal API independently of the two Windows binaries.
+- `src/platform/win.rs` coordinates the main window. The `win/` modules own
+  window lifetime, hooks, gesture recognition, command dispatch, layout access
+  and the tray. `src/platform/ui/` owns controls, painting and notifications.
+- `src/input/ring_buffer.rs` owns the recent-input journal. `src/input_journal.rs`
+  adapts it to commands. `src/input/layout_decode.rs` handles keyboard decoding.
+- `src/domain/text/` owns selection probing, journal commands, multilingual
+  planning and model ranking. `src/conversion/input.rs` owns input batches.
+- `src/config.rs` handles profile I/O and `src/config/config_validator.rs`
+  validates active bindings. `src/input/hotkeys.rs` tracks OS registrations.
 
 ### Key Patterns
 
-**AppState**: Central state struct stored in window user data (`GWLP_USERDATA`). Access via `with_state_mut(hwnd, |state| ...)`.
-
-**Error handling**: Uses `ui_call!` and `ui_try!` macros to push errors to a notification queue rather than panicking. Errors are shown to users via balloon notifications.
-
-**Hotkey system**: Two modes:
-1. Traditional hotkeys via `RegisterHotKey` (single chord)
-2. Chord sequences (e.g., double-tap Shift) tracked via `HotkeySequence` and runtime state
-
-**Config**: JSON at `%APPDATA%\RustSwitcher\config.json`. Loaded via `confy` crate. Always validate with `cfg.validate_hotkey_sequences()` before saving.
-
-### Win32 Specifics
-
-- Window class: `RustSwitcherMainWindow`
-- Uses `WH_KEYBOARD_LL` hook for keystroke capture (in `keyboard/capture.rs`)
-- Uses `WH_MOUSE_LL` hook for mouse events
-- Tray icon via `Shell_NotifyIconW`
-- Dark mode via `DwmSetWindowAttribute` and custom `WM_CTLCOLOR*` handling
+- Use scoped state access in `win/state.rs`. Finish mutable access before
+  repaint, popup menus, destruction or waiting for providers. The UI thread
+  owns command execution. Carry the original target through deferred work.
+- Register only system bindings without hook sequences. Preserve the difference
+  between absent selections and blocked probes. A worker must never inject
+  input on its own. Verify journal recovery on interrupted or partial delivery.
+- Profiles are TOML at `%APPDATA%\RustSwitcher\config.json` or
+  `%APPDATA%\RustSwitcherDebug\config.json`. Preserve explicit removals and
+  validate a saved profile before patching one field. Apply replaces the form.
+- Use the UI error queue and metadata-only tracing. Tray delivery is best effort.
+  See [actions and recovery](docs/spec.md#actions-and-behavior) and the
+  [Windows test plan](docs/windows-11-manual-test-plan.md).
 
 ## Testing
 
-Tests are in `src/tests/`. Run a single test:
+Tests live in `src/tests/` and alongside their modules. Run a single test with
 
 ```powershell
 cargo +nightly test test_name -- --nocapture

@@ -3,13 +3,9 @@
     reason = "The binary integrates Win32 and NLP crates that currently pull parallel transitive major versions."
 )]
 
-// Library target is intentionally minimal and cross-platform.
-//
-// The Windows application lives in `src/main.rs` and declares its own module tree.
-// If we compile the Windows app modules here, `cargo check` / `cargo clippy --all-targets`
-// will build the library target first and hit `dead_code` cascades under `-D warnings`.
-//
-// The only code that belongs in the shared library right now is `rust-switcher-core`.
+// The public API keeps the core mapping and input journal available
+// without linking the window, hook or notification owners. Both Windows
+// binaries declare the application modules independently in main_body.rs.
 
 pub use rust_switcher_core as core;
 
@@ -19,6 +15,9 @@ mod keyboard_test_fixture;
 #[cfg(windows)]
 #[path = "platform/win/layout_library.rs"]
 mod layout_library;
+#[cfg(windows)]
+#[path = "platform/win/layout_list.rs"]
+mod layout_list;
 #[cfg(windows)]
 #[path = "input/layout_tables.rs"]
 mod layout_tables;

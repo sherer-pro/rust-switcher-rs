@@ -76,7 +76,13 @@ Settings keep the historical `%APPDATA%/RustSwitcher/config.json` path and TOML
 format. Saves validate and serialize before writing a same-directory temporary
 file, sync its contents, then atomically replace the destination. Missing defaults
 are created without overwriting a racing writer. Invalid existing files are
-reported unchanged. This prevents truncation on interrupted/failed writes; it is
-not a guarantee against power loss, failing storage, or concurrent last-writer
-updates. A replacement inherits directory permissions rather than preserving a
-custom per-file ACL.
+reported unchanged on startup, Cancel and tray theme updates. An explicit
+Apply replaces the complete profile, even when the previous file is unreadable.
+A theme patch preserves other TOML values but can normalize formatting and
+remove comments. A save cannot protect against power loss, failing storage or
+concurrent last-writer updates. A replacement inherits directory permissions
+and can lose a custom per-file ACL.
+
+Before testing a downgrade, keep a copy of the original profile. Older builds
+can ignore `disabled_sequences` and restore cleared defaults. Check the
+[profile compatibility rules](spec.md#configuration) with a disposable user.

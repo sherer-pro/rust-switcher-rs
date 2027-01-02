@@ -42,14 +42,12 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(hook, code, wparam, lparam) }
 }
 
-pub fn install() {
-    if HOOK_HANDLE.load(Ordering::Relaxed) != 0 {
-        return;
-    }
+pub(super) fn install() -> windows::core::Result<()> {
+    let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(proc), None, 0) }?;
+    HOOK_HANDLE.store(hook.0 as isize, Ordering::Relaxed);
+    Ok(())
+}
 
-    if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(proc), None, 0) } {
-        HOOK_HANDLE.store(h.0 as isize, Ordering::Relaxed);
-        #[cfg(debug_assertions)]
-        tracing::info!("WH_MOUSE_LL installed");
-    }
+pub(super) fn uninstall() {
+    super::unhook(&HOOK_HANDLE);
 }

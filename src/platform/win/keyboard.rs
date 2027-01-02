@@ -20,8 +20,8 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::SystemInformation::GetTickCount64,
     UI::WindowsAndMessaging::{
-        CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW,
-        SetWindowsHookExW, WH_KEYBOARD_LL,
+        CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW,
+        WH_KEYBOARD_LL,
     },
 };
 
@@ -153,6 +153,15 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if !foreground_is_owned_by_main()
         && !e2e_scope::allows_foreground(unsafe { GetForegroundWindow() })
     {
+        mods::reset_mods_state();
+        if let Some(hwnd) = main_hwnd() {
+            super::with_state_mut_do(hwnd, |state| {
+                state.runtime_chord_capture = Default::default();
+                state.hotkey_capture.pending_mods_valid = false;
+                state.hotkey_capture.last_input_tick_ms = 0;
+                sequence::clear_deferred_sequence(hwnd, state);
+            });
+        }
         return unsafe { CallNextHookEx(hook, code, wparam, lparam) };
     }
 
@@ -180,14 +189,19 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             && crate::input::ring_buffer::last_char_triggers_autoconvert()
             && let Some(hwnd) = main_hwnd()
         {
-            let _ = unsafe {
-                PostMessageW(
-                    Some(hwnd),
-                    crate::platform::ui::error_notifier::WM_APP_AUTOCONVERT,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            super::with_state_mut_do(hwnd, |state| {
+                if state.autoconvert_feature_enabled
+                    && state.autoconvert_enabled
+                    && !input::ring_buffer::last_token_autoconverted()
+                {
+                    super::runtime::enqueue(
+                        hwnd,
+                        state,
+                        crate::app::RuntimeCommand::AutoconvertLastWord,
+                        crate::app::TriggerStamp::capture(),
+                    );
+                }
+            });
         }
     }
 
@@ -218,36 +232,19 @@ extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(hook, code, wparam, lparam) }
 }
 
-/// Installs the low level keyboard hook used for hotkey capture.
-///
-/// On failure, the error is routed through the UI error notifier. This keeps the
-/// release build observable even without logs.
-pub fn install(hwnd: HWND, state: &mut crate::app::AppState) {
-    MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-
-    if HOOK_HANDLE.load(Ordering::Relaxed) != 0 {
-        return;
-    }
-
+pub(super) fn install(hwnd: HWND) -> windows::core::Result<()> {
     crate::input::ring_buffer::warm_decoder();
     crate::domain::text::multilang::warm();
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0) }?;
+    MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    HOOK_HANDLE.store(hook.0 as isize, Ordering::Relaxed);
+    Ok(())
+}
 
-    match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0) } {
-        Ok(h) => {
-            HOOK_HANDLE.store(h.0 as isize, Ordering::Relaxed);
-            #[cfg(debug_assertions)]
-            tracing::info!("WH_KEYBOARD_LL installed");
-        }
-        Err(e) => {
-            crate::platform::ui::error_notifier::push(
-                hwnd,
-                state,
-                crate::platform::ui::error_notifier::T_UI,
-                "Failed to install keyboard hook",
-                &e,
-            );
-        }
-    }
+pub(super) fn uninstall() {
+    MAIN_HWND.store(0, Ordering::Relaxed);
+    super::unhook(&HOOK_HANDLE);
+    mods::reset_mods_state();
 }
 
 #[cfg(test)]

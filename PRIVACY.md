@@ -89,7 +89,7 @@ Missing or invalid files leave the model unavailable; the application does not
 download, replace, repair, or create model files. These files contain public
 model data, not input history. Loaded models remain in RAM until process exit.
 
-Explicit conversion retains its deterministic layout fallback when evidence is
+Explicit conversion with a known source retains its layout fallback when evidence is
 unavailable. Smart conversion and AutoConvert retain their existing requirement
 for sufficient local evidence.
 
@@ -103,7 +103,7 @@ automatically deleted.
 ## Saved settings and autostart
 
 Preferences such as hotkeys, conversion options, timing, theme, and startup
-window behavior are stored in a plain text settings file at
+window behavior are stored in a plain text TOML file at
 `%APPDATA%\RustSwitcher\config.json`. Development builds use
 `%APPDATA%\RustSwitcherDebug\config.json`. These files contain preferences,
 not a record of typed text. Saving uses a temporary file in the same folder.

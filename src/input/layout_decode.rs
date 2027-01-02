@@ -20,11 +20,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC, MapVirtualKeyExW, ToUnicodeEx, VK_SPACE,
 };
 use windows::Win32::UI::{
-    Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL},
+    Input::KeyboardAndMouse::{GetKeyboardLayout, HKL},
     WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
-use crate::layout_tables::{Composition, KeyboardTables, Translation};
+use crate::{
+    layout_list::{self, MAX_INSTALLED_LAYOUTS},
+    layout_tables::{Composition, KeyboardTables, Translation},
+};
 
 const DECODE_TIMEOUT: Duration = Duration::from_millis(100);
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(3);
@@ -33,7 +36,6 @@ const REFRESH_BUDGET: Duration = Duration::from_millis(250);
 const FAILED_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const PREPARATION_QUEUE_CAPACITY: usize = 8;
 const MAX_BACKGROUND_PREPARATIONS: usize = 4;
-const MAX_INSTALLED_LAYOUTS: usize = 1024;
 #[cfg(test)]
 const UTF16_CAPACITY: usize = 16;
 
@@ -423,22 +425,7 @@ fn prepare_tables(
 }
 
 fn current_layouts() -> Vec<usize> {
-    let count = unsafe { GetKeyboardLayoutList(None) };
-    let mut layouts = Vec::new();
-    if let Ok(count) = usize::try_from(count)
-        && (1..=MAX_INSTALLED_LAYOUTS).contains(&count)
-    {
-        let mut handles = vec![HKL::default(); count];
-        let copied = unsafe { GetKeyboardLayoutList(Some(&mut handles)) };
-        if let Ok(copied) = usize::try_from(copied) {
-            layouts.extend(
-                handles
-                    .into_iter()
-                    .take(copied)
-                    .filter_map(|layout| (!layout.0.is_null()).then_some(layout.0 as usize)),
-            );
-        }
-    }
+    let handles = layout_list::read(MAX_INSTALLED_LAYOUTS);
     // Explicit foreground identity supplements the calling thread's catalog.
     let foreground = unsafe { GetForegroundWindow() };
     let thread_id = if foreground.0.is_null() {
@@ -447,6 +434,14 @@ fn current_layouts() -> Vec<usize> {
         unsafe { GetWindowThreadProcessId(foreground, None) }
     };
     let foreground_layout = unsafe { GetKeyboardLayout(thread_id) };
+    prioritize_foreground(&handles, foreground_layout)
+}
+
+fn prioritize_foreground(handles: &[HKL], foreground_layout: HKL) -> Vec<usize> {
+    let mut layouts: Vec<_> = handles
+        .iter()
+        .filter_map(|layout| (!layout.0.is_null()).then_some(layout.0 as usize))
+        .collect();
     if !foreground_layout.0.is_null() {
         let raw = foreground_layout.0 as usize;
         layouts.retain(|layout| *layout != raw);
@@ -495,6 +490,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn decoder_prioritizes_even_an_absent_foreground_and_retains_other_duplicates() {
+        let sample = layout_list::sample_handles();
+        let missing = HKL(0x0419_0419usize as *mut _);
+        assert_eq!(
+            prioritize_foreground(&sample, missing),
+            [
+                0x0419_0419,
+                0x0409_0409,
+                0xf001_0409,
+                0xe001_0411,
+                0x0409_0409
+            ]
+        );
+        assert_eq!(
+            prioritize_foreground(&sample, sample[0]),
+            [0x0409_0409, 0xf001_0409, 0xe001_0411]
+        );
+        assert_eq!(prioritize_foreground(&[], missing), [0x0419_0419]);
+        assert!(prioritize_foreground(&[], HKL::default()).is_empty());
+    }
 
     fn german_layout() -> usize {
         crate::keyboard_test_fixture::require_hosted_keyboard_fixture();

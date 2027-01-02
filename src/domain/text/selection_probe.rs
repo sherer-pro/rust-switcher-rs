@@ -30,7 +30,7 @@ const MAX_WINDOW_TEXT_UNITS: usize = 1_048_576;
 
 /// Plain handle values may cross the worker boundary; COM objects never do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FocusTarget {
+pub(crate) struct FocusTarget {
     foreground: usize,
     focus: usize,
     thread: u32,
@@ -38,7 +38,12 @@ pub(super) struct FocusTarget {
 }
 
 impl FocusTarget {
-    pub(super) fn capture() -> Option<Self> {
+    #[cfg(test)]
+    pub(crate) fn fixture(focus: usize) -> Self {
+        Self { foreground: 1, focus, thread: 2, process: 3 }
+    }
+
+    pub(crate) fn capture() -> Option<Self> {
         let foreground = unsafe { GetForegroundWindow() };
         if foreground.0.is_null() { return None; }
         let thread = unsafe { GetWindowThreadProcessId(foreground, None) };
@@ -59,7 +64,7 @@ impl FocusTarget {
         })
     }
 
-    pub(super) fn is_current(self) -> bool { Self::capture() == Some(self) }
+    pub(crate) fn is_current(self) -> bool { Self::capture() == Some(self) }
 
     pub(super) fn foreground_hwnd(self) -> HWND { HWND(self.foreground as *mut _) }
 

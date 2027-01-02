@@ -1,10 +1,10 @@
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
-    UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_HOTKEY},
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{KillTimer, SetTimer},
 };
 
 use crate::{
-    app::{DeferredSequenceHotkey, HotkeySlot},
+    app::{DeferredSequenceHotkey, HotkeySlot, TriggerStamp},
     config,
     input::hotkeys::{
         HK_CONVERT_LAST_SEQUENCE_ID, HK_CONVERT_LAST_WORD_ID, HK_CONVERT_SELECTION_ID,
@@ -35,18 +35,7 @@ const SLOT_ORDER: [HotkeySlot; 8] = [
     HotkeySlot::Pause,
 ];
 
-pub(crate) fn chord_matches(template: config::HotkeyChord, input: config::HotkeyChord) -> bool {
-    if template.mods != input.mods {
-        return false;
-    }
-    if template.vk != input.vk {
-        return false;
-    }
-    if template.mods_vks == 0 {
-        return true;
-    }
-    template.mods_vks == input.mods_vks
-}
+pub(crate) use crate::config::chord_matches;
 
 pub(crate) fn progress_for_slot_mut(
     state: &mut crate::app::AppState,
@@ -98,24 +87,22 @@ pub(crate) fn effective_gap_ms(_slot: crate::app::HotkeySlot, seq: config::Hotke
 }
 
 fn deferred_sequence_delay_ms(seq: config::HotkeySequence) -> u32 {
-    seq.max_gap_ms.min(DEFERRED_SEQUENCE_DISAMBIGUATION_MS)
+    if sequence_chord_count(seq) == 1 {
+        DEFERRED_SEQUENCE_DISAMBIGUATION_MS
+    } else {
+        seq.max_gap_ms.min(DEFERRED_SEQUENCE_DISAMBIGUATION_MS)
+    }
 }
 
 fn sequence_chord_count(seq: config::HotkeySequence) -> usize {
-    [Some(seq.first), seq.second, seq.third]
-        .iter()
-        .flatten()
-        .count()
+    sequence_chords(seq).iter().flatten().count()
 }
 
 fn sequence_chords(seq: config::HotkeySequence) -> [Option<config::HotkeyChord>; 3] {
     [Some(seq.first), seq.second, seq.third]
 }
 
-fn sequence_has_prefix(
-    longer: config::HotkeySequence,
-    prefix: config::HotkeySequence,
-) -> bool {
+fn sequence_has_prefix(longer: config::HotkeySequence, prefix: config::HotkeySequence) -> bool {
     let longer_chords = sequence_chords(longer);
     let prefix_chords = sequence_chords(prefix);
     let prefix_len = sequence_chord_count(prefix);
@@ -129,23 +116,37 @@ fn sequence_has_prefix(
         .zip(prefix_chords.iter())
         .take(prefix_len)
         .all(|(longer, prefix)| match (longer, prefix) {
-            (Some(longer), Some(prefix)) => chord_matches(*longer, *prefix),
+            (Some(longer), Some(prefix)) => config::chords_overlap(*longer, *prefix),
             _ => false,
         })
 }
 
-fn priority_index(slot: HotkeySlot) -> usize {
-    SLOT_ORDER
-        .iter()
-        .position(|candidate| *candidate == slot)
-        .unwrap_or(SLOT_ORDER.len())
+// Compare completed gestures only. Equal ranks retain SLOT_ORDER, including
+// the shared actions that need selection/layout fallback.
+fn match_rank(seq: config::HotkeySequence) -> (usize, usize, std::cmp::Reverse<u32>) {
+    let len = sequence_chord_count(seq);
+    let specific = sequence_chords(seq)
+        .into_iter()
+        .flatten()
+        .filter(|chord| chord.mods_vks != 0)
+        .count();
+    let gap = if len > 1 { seq.max_gap_ms } else { 0 };
+    (len, specific, std::cmp::Reverse(gap))
 }
 
 fn clear_all_sequence_progress(state: &mut crate::app::AppState) {
     state.hotkey_sequence_progress = crate::app::HotkeySequenceProgress::default();
 }
 
-fn clear_deferred_sequence(hwnd: HWND, state: &mut crate::app::AppState) {
+pub(super) fn take_deferred_sequence(
+    state: &mut crate::app::AppState,
+) -> Option<DeferredSequenceHotkey> {
+    let deferred = state.deferred_sequence_hotkey.take()?;
+    clear_all_sequence_progress(state);
+    Some(deferred)
+}
+
+pub(super) fn clear_deferred_sequence(hwnd: HWND, state: &mut crate::app::AppState) {
     state.deferred_sequence_hotkey = None;
     clear_all_sequence_progress(state);
     unsafe {
@@ -176,7 +177,10 @@ fn chord_can_continue_deferred_sequence(
         if usize::from(progress.matched_chords) < deferred_len {
             return false;
         }
-        if now_ms.saturating_sub(progress.first_tick_ms) >= effective_gap_ms(slot, seq) {
+        let elapsed = now_ms.saturating_sub(progress.first_tick_ms);
+        if elapsed >= effective_gap_ms(slot, seq)
+            || elapsed >= u64::from(deferred_sequence_delay_ms(deferred_seq))
+        {
             return false;
         }
 
@@ -188,29 +192,23 @@ fn chord_can_continue_deferred_sequence(
     })
 }
 
-fn chord_can_match_any_sequence_now(
+fn continues_gesture(
     state: &crate::app::AppState,
     chord: config::HotkeyChord,
     now_ms: u64,
 ) -> bool {
-    SLOT_ORDER.iter().copied().any(|slot| {
+    SLOT_ORDER.into_iter().any(|slot| {
         let Some(seq) = state.active_hotkey_sequences.get(slot) else {
             return false;
         };
-
         let progress = progress_for_slot(state, slot);
-        if progress.matched_chords > 0
+        progress.matched_chords > 0
             && now_ms.saturating_sub(progress.first_tick_ms) < effective_gap_ms(slot, seq)
             && sequence_chords(seq)
                 .get(usize::from(progress.matched_chords))
                 .copied()
                 .flatten()
                 .is_some_and(|next| chord_matches(next, chord))
-        {
-            return true;
-        }
-
-        chord_matches(seq.first, chord)
     })
 }
 
@@ -220,26 +218,48 @@ pub(crate) fn take_deferred_sequence_disambiguated_by_chord(
     now_ms: u64,
 ) -> Option<HotkeySlot> {
     let deferred = state.deferred_sequence_hotkey?;
-    if !chord_can_match_any_sequence_now(state, chord, now_ms) {
+    let starts_gesture = SLOT_ORDER.into_iter().any(|slot| {
+        state
+            .active_hotkey_sequences
+            .get(slot)
+            .is_some_and(|seq| chord_matches(seq.first, chord))
+    });
+    if !starts_gesture && !continues_gesture(state, chord, now_ms) {
         return None;
     }
-    if chord_can_continue_deferred_sequence(state, deferred.slot, chord, now_ms) {
+    if now_ms < deferred.deadline_ms
+        && chord_can_continue_deferred_sequence(state, deferred.slot, chord, now_ms)
+    {
         return None;
     }
 
-    state.deferred_sequence_hotkey = None;
-    Some(deferred.slot)
+    take_deferred_sequence(state).map(|pending| pending.slot)
 }
 
-pub(crate) fn post_hotkey(hwnd: HWND, id: i32) -> windows::core::Result<()> {
-    let id_usize = usize::try_from(id).map_err(|_| {
-        windows::core::Error::new(
-            windows::core::HRESULT(0x8007_0057_u32.cast_signed()),
-            "hotkey id must be non-negative",
-        )
-    })?;
+fn dispatch(hwnd: HWND, state: &mut crate::app::AppState, slot: HotkeySlot, stamp: TriggerStamp) {
+    if let Some(action) = crate::input::hotkeys::action_from_id(hotkey_id_for_slot(slot)) {
+        crate::platform::win::runtime::enqueue(
+            hwnd,
+            state,
+            crate::app::RuntimeCommand::Hotkey(action),
+            stamp,
+        );
+    }
+}
 
-    unsafe { PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(id_usize), LPARAM(0)) }
+fn arm_timer(
+    state: &mut crate::app::AppState,
+    stamp: TriggerStamp,
+    start: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if let Some(pending) = &mut state.deferred_sequence_hotkey {
+        pending.stamp = stamp;
+    }
+    if let Err(error) = start() {
+        take_deferred_sequence(state);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(crate) fn try_match_sequence(
@@ -252,7 +272,7 @@ pub(crate) fn try_match_sequence(
         return SequenceMatch::NoMatch;
     };
 
-    let chords = [Some(seq.first), seq.second, seq.third];
+    let chords = sequence_chords(seq);
     let chord_count = chords.iter().flatten().count();
 
     if chord_count == 1 {
@@ -318,41 +338,58 @@ pub(crate) fn try_match_any_sequence_slot(
     chord: config::HotkeyChord,
     now_ms: u64,
 ) -> SequenceMatch {
-    let mut consumed_slots = Vec::new();
-    let mut triggered_slots = Vec::new();
+    let mut consumed = false;
+    let mut winner = None;
 
     for slot in SLOT_ORDER {
         let result = try_match_sequence(state, slot, chord, now_ms);
         match result {
             SequenceMatch::NoMatch => {}
-            SequenceMatch::Consumed => consumed_slots.push(slot),
+            SequenceMatch::Consumed => consumed = true,
             SequenceMatch::Triggered(slot) => {
-                triggered_slots.push(slot);
-                break;
+                if let Some(seq) = state.active_hotkey_sequences.get(slot)
+                    && winner.is_none_or(|(_, best)| match_rank(seq) > match_rank(best))
+                {
+                    winner = Some((slot, seq));
+                }
             }
             SequenceMatch::Pending(_, _) => unreachable!("per-slot matching cannot defer"),
         }
     }
 
-    if let Some(triggered) = triggered_slots
-        .iter()
-        .copied()
-        .min_by_key(|slot| priority_index(*slot))
-    {
-        let Some(triggered_seq) = state.active_hotkey_sequences.get(triggered) else {
-            return SequenceMatch::Triggered(triggered);
-        };
+    if let Some((triggered, triggered_seq)) = winner {
         let triggered_len = sequence_chord_count(triggered_seq);
-        let has_longer_waiting_prefix = consumed_slots.iter().copied().any(|slot| {
-            state
-                .active_hotkey_sequences
-                .get(slot)
-                .is_some_and(|seq| sequence_chord_count(seq) > triggered_len)
-        });
+        // A single repeated key can also be the middle of a pending triple.
+        // Keep the original deadline instead of firing or restarting the single.
+        if triggered_len == 1
+            && let Some(pending) = state.deferred_sequence_hotkey
+            && let Some(prefix) = state.active_hotkey_sequences.get(pending.slot)
+            && SLOT_ORDER.into_iter().any(|slot| {
+                progress_for_slot(state, slot).matched_chords == 2
+                    && state
+                        .active_hotkey_sequences
+                        .get(slot)
+                        .is_some_and(|seq| sequence_has_prefix(seq, prefix))
+            })
+        {
+            return SequenceMatch::Consumed;
+        }
+        let has_longer_waiting_prefix = consumed
+            && SLOT_ORDER.into_iter().any(|slot| {
+                usize::from(progress_for_slot(state, slot).matched_chords) == triggered_len
+                    && state
+                        .active_hotkey_sequences
+                        .get(slot)
+                        .is_some_and(|seq| sequence_has_prefix(seq, triggered_seq))
+            });
 
         if has_longer_waiting_prefix {
             let delay_ms = deferred_sequence_delay_ms(triggered_seq);
-            state.deferred_sequence_hotkey = Some(DeferredSequenceHotkey { slot: triggered });
+            state.deferred_sequence_hotkey = Some(DeferredSequenceHotkey {
+                slot: triggered,
+                stamp: TriggerStamp::default(),
+                deadline_ms: now_ms.saturating_add(u64::from(delay_ms)),
+            });
             return SequenceMatch::Pending(triggered, delay_ms);
         }
 
@@ -361,11 +398,51 @@ pub(crate) fn try_match_any_sequence_slot(
         return SequenceMatch::Triggered(triggered);
     }
 
-    if consumed_slots.is_empty() {
-        SequenceMatch::NoMatch
-    } else {
+    if consumed {
         SequenceMatch::Consumed
+    } else {
+        SequenceMatch::NoMatch
     }
+}
+
+// Do not splice a partial gesture in A onto a new gesture in B. Keep the
+// original generation across a secure clear in the same field. Only a
+// layout-only route can then proceed, never a text action.
+fn reset_if_target_changed(state: &mut crate::app::AppState, now: TriggerStamp) -> bool {
+    if state
+        .hotkey_sequence_progress
+        .origin
+        .is_some_and(|prior| prior.target != now.target)
+    {
+        clear_all_sequence_progress(state);
+        return state.deferred_sequence_hotkey.take().is_some();
+    }
+    false
+}
+
+fn advance(
+    state: &mut crate::app::AppState,
+    chord: config::HotkeyChord,
+    now_ms: u64,
+    capture: impl FnOnce() -> TriggerStamp,
+) -> (SequenceMatch, TriggerStamp) {
+    let origin = state
+        .hotkey_sequence_progress
+        .origin
+        .filter(|_| continues_gesture(state, chord, now_ms));
+    let matched = try_match_any_sequence_slot(state, chord, now_ms);
+    if matched == SequenceMatch::NoMatch {
+        state.hotkey_sequence_progress.origin = None;
+        return (matched, TriggerStamp::default());
+    }
+    let stamp = origin.unwrap_or_else(capture);
+    if matches!(
+        matched,
+        SequenceMatch::Consumed | SequenceMatch::Pending(..)
+    ) {
+        state.hotkey_sequence_progress.origin = Some(stamp);
+    }
+    (matched, stamp)
 }
 
 pub(crate) fn try_match_any_sequence(
@@ -374,43 +451,60 @@ pub(crate) fn try_match_any_sequence(
     chord: config::HotkeyChord,
     now_ms: u64,
 ) -> windows::core::Result<bool> {
-    if let Some(slot) = take_deferred_sequence_disambiguated_by_chord(state, chord, now_ms) {
+    if state.hotkey_sequence_progress.origin.is_some()
+        && reset_if_target_changed(state, TriggerStamp::capture())
+    {
         unsafe {
             let _ = KillTimer(Some(hwnd), DEFERRED_SEQUENCE_TIMER_ID);
         }
-        post_hotkey(hwnd, hotkey_id_for_slot(slot))?;
+    }
+    let prior = state.deferred_sequence_hotkey;
+    if let Some(deferred) = prior
+        && let Some(slot) = take_deferred_sequence_disambiguated_by_chord(state, chord, now_ms)
+    {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), DEFERRED_SEQUENCE_TIMER_ID);
+        }
+        dispatch(hwnd, state, slot, deferred.stamp);
     }
 
-    match try_match_any_sequence_slot(state, chord, now_ms) {
+    let (matched, stamp) = advance(state, chord, now_ms, TriggerStamp::capture);
+    match matched {
         SequenceMatch::NoMatch => Ok(false),
         SequenceMatch::Consumed => Ok(true),
         SequenceMatch::Pending(_, delay_ms) => {
-            unsafe {
+            arm_timer(state, stamp, || unsafe {
                 let _ = KillTimer(Some(hwnd), DEFERRED_SEQUENCE_TIMER_ID);
-                let _ = SetTimer(Some(hwnd), DEFERRED_SEQUENCE_TIMER_ID, delay_ms, None);
-            }
+                if SetTimer(Some(hwnd), DEFERRED_SEQUENCE_TIMER_ID, delay_ms, None) == 0 {
+                    Err(crate::utils::helpers::last_error())
+                } else {
+                    Ok(())
+                }
+            })?;
             Ok(true)
         }
         SequenceMatch::Triggered(slot) => {
             clear_deferred_sequence(hwnd, state);
-            post_hotkey(hwnd, hotkey_id_for_slot(slot))?;
+            dispatch(hwnd, state, slot, stamp);
             Ok(true)
         }
     }
 }
 
-pub(crate) fn handle_deferred_sequence_timer(
-    hwnd: HWND,
-    state: &mut crate::app::AppState,
-) -> windows::core::Result<()> {
+pub(crate) fn handle_deferred_sequence_timer(hwnd: HWND, state: &mut crate::app::AppState) {
+    // A queued WM_TIMER may belong to a prior gesture with the same ID.
+    if state
+        .deferred_sequence_hotkey
+        .is_some_and(|p| super::now_tick_ms() < p.deadline_ms)
+    {
+        return;
+    }
     unsafe {
         let _ = KillTimer(Some(hwnd), DEFERRED_SEQUENCE_TIMER_ID);
     }
-    let Some(deferred) = state.deferred_sequence_hotkey.take() else {
-        return Ok(());
-    };
-    clear_all_sequence_progress(state);
-    post_hotkey(hwnd, hotkey_id_for_slot(deferred.slot))
+    if let Some(deferred) = take_deferred_sequence(state) {
+        dispatch(hwnd, state, deferred.slot, deferred.stamp);
+    }
 }
 
 #[cfg(test)]
@@ -461,6 +555,90 @@ mod tests {
         AppState {
             active_hotkey_sequences: sequences,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_partial_gesture_cannot_cross_fields_or_refresh_its_edit_generation() {
+        let chord = modifier_only_chord(MOD_SHIFT.0, MODVK_LSHIFT);
+        let mut state = state_with_sequences(HotkeySequenceValues {
+            last_word: Some(double_modifier_sequence(MOD_SHIFT.0, MODVK_LSHIFT)),
+            switch_layout: Some(triple_modifier_sequence(MOD_SHIFT.0, MODVK_LSHIFT)),
+            ..Default::default()
+        });
+        let a = TriggerStamp {
+            target: Some(crate::domain::text::FocusTarget::fixture(8)),
+            generation: 4,
+        };
+        let b = TriggerStamp {
+            target: Some(crate::domain::text::FocusTarget::fixture(9)),
+            generation: 5,
+        };
+        assert_eq!(
+            advance(&mut state, chord, 100, || a).0,
+            SequenceMatch::Consumed
+        );
+        assert!(!reset_if_target_changed(&mut state, b));
+        assert_eq!(
+            advance(&mut state, chord, 200, || b).0,
+            SequenceMatch::Consumed
+        );
+        assert!(matches!(
+            advance(&mut state, chord, 300, || b).0,
+            SequenceMatch::Pending(..)
+        ));
+        assert!(reset_if_target_changed(&mut state, a));
+        assert_eq!(
+            advance(&mut state, chord, 400, || a).0,
+            SequenceMatch::Consumed
+        );
+        assert!(matches!(
+            advance(&mut state, chord, 500, || a).0,
+            SequenceMatch::Pending(..)
+        ));
+        let cleared = TriggerStamp { generation: 6, ..a };
+        assert!(!reset_if_target_changed(&mut state, cleared));
+        let (action, stamp) = advance(&mut state, chord, 600, || cleared);
+        assert_eq!(action, SequenceMatch::Triggered(HotkeySlot::SwitchLayout));
+        assert_eq!(stamp.generation, a.generation);
+    }
+
+    #[test]
+    fn failed_timer_discards_the_prefix_and_allows_an_immediate_retry() {
+        let mut state = state_with_sequences(HotkeySequenceValues {
+            last_word: Some(double_modifier_sequence(MOD_SHIFT.0, MODVK_LSHIFT)),
+            pause: Some(triple_modifier_sequence(MOD_SHIFT.0, MODVK_LSHIFT)),
+            ..Default::default()
+        });
+        let chord = modifier_only_chord(MOD_SHIFT.0, MODVK_LSHIFT);
+        for start in [0, 200] {
+            assert_eq!(
+                try_match_any_sequence_slot(&mut state, chord, start),
+                SequenceMatch::Consumed
+            );
+            assert_eq!(
+                try_match_any_sequence_slot(&mut state, chord, start + 100),
+                SequenceMatch::Pending(HotkeySlot::LastWord, 325)
+            );
+            let original = TriggerStamp {
+                target: Some(crate::domain::text::FocusTarget::fixture(8)),
+                generation: 4,
+            };
+            if start == 0 {
+                assert!(
+                    arm_timer(&mut state, original, || Err(
+                        windows::Win32::Foundation::E_FAIL.into()
+                    ))
+                    .is_err()
+                );
+                assert!(state.deferred_sequence_hotkey.is_none());
+            } else {
+                arm_timer(&mut state, original, || Ok(())).unwrap();
+                let pending = take_deferred_sequence(&mut state).unwrap();
+                assert_eq!(pending.stamp.target, original.target);
+                assert_eq!(pending.stamp.generation, original.generation);
+                assert_eq!(pending.deadline_ms, 625);
+            }
         }
     }
 
@@ -536,6 +714,230 @@ mod tests {
             try_match_any_sequence_slot(&mut state, chord, 250),
             SequenceMatch::Triggered(HotkeySlot::LastWord)
         );
+    }
+
+    #[test]
+    fn specific_side_and_wildcard_are_both_reachable_in_either_slot_order() {
+        let generic = HotkeySequence {
+            first: HotkeyChord {
+                mods: MOD_CONTROL.0,
+                mods_vks: 0,
+                vk: Some(u32::from(b'K')),
+            },
+            second: None,
+            third: None,
+            max_gap_ms: 1000,
+        };
+        let left = HotkeyChord {
+            mods_vks: config::MODVK_LCTRL,
+            ..generic.first
+        };
+        let right = HotkeyChord {
+            mods_vks: MODVK_RCTRL,
+            ..generic.first
+        };
+        let specific = HotkeySequence {
+            first: left,
+            ..generic
+        };
+        for (layout, pause, left_slot, right_slot) in [
+            (
+                generic,
+                specific,
+                HotkeySlot::Pause,
+                HotkeySlot::SwitchLayout,
+            ),
+            (
+                specific,
+                generic,
+                HotkeySlot::SwitchLayout,
+                HotkeySlot::Pause,
+            ),
+        ] {
+            let cfg = config::Config {
+                hotkey_switch_layout_sequence: Some(layout),
+                hotkey_pause_sequence: Some(pause),
+                ..Default::default()
+            };
+            assert!(cfg.validate_hotkey_sequences().is_ok());
+            assert!(!config::same_binding(Some(generic), Some(specific)));
+            let mut state = state_with_sequences(HotkeySequenceValues::from_config(&cfg));
+            for (chord, slot) in [(left, left_slot), (right, right_slot)] {
+                assert_eq!(
+                    try_match_any_sequence_slot(&mut state, chord, 100),
+                    SequenceMatch::Triggered(slot)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn more_specific_timing_wins_only_while_both_multi_chords_can_complete() {
+        let broad = double_modifier_sequence(MOD_CONTROL.0, MODVK_RCTRL);
+        let narrow = HotkeySequence {
+            max_gap_ms: 250,
+            ..broad
+        };
+        let cfg = config::Config {
+            hotkey_switch_layout_sequence: Some(broad),
+            hotkey_pause_sequence: Some(narrow),
+            ..Default::default()
+        };
+        assert!(cfg.validate_hotkey_sequences().is_ok());
+        for (gap, winner) in [(249, HotkeySlot::Pause), (250, HotkeySlot::SwitchLayout)] {
+            let mut state = state_with_sequences(HotkeySequenceValues::from_config(&cfg));
+            assert_eq!(
+                try_match_any_sequence_slot(&mut state, broad.first, 100),
+                SequenceMatch::Consumed
+            );
+            assert_eq!(
+                try_match_any_sequence_slot(&mut state, broad.first, 100 + gap),
+                SequenceMatch::Triggered(winner)
+            );
+        }
+    }
+
+    #[test]
+    fn single_chord_waits_for_matching_prefix_only_and_keeps_shared_priority() {
+        let left = modifier_only_chord(MOD_CONTROL.0, config::MODVK_LCTRL);
+        let right = modifier_only_chord(MOD_CONTROL.0, MODVK_RCTRL);
+        let generic = HotkeySequence {
+            first: modifier_only_chord(MOD_CONTROL.0, 0),
+            second: None,
+            third: None,
+            max_gap_ms: 1,
+        };
+        let shared = HotkeySequence {
+            max_gap_ms: 500,
+            ..generic
+        };
+        let cfg = config::Config {
+            hotkey_switch_layout_sequence: Some(generic),
+            hotkey_convert_last_word_sequence: Some(shared),
+            hotkey_pause_sequence: Some(double_modifier_sequence(
+                MOD_CONTROL.0,
+                config::MODVK_LCTRL,
+            )),
+            ..Default::default()
+        };
+        assert!(cfg.validate_hotkey_sequences().is_ok());
+        assert!(config::same_binding(Some(generic), Some(shared)));
+        let mut state = state_with_sequences(HotkeySequenceValues::from_config(&cfg));
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, right, 100),
+            SequenceMatch::Triggered(HotkeySlot::SwitchLayout)
+        );
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, left, 200),
+            SequenceMatch::Pending(HotkeySlot::SwitchLayout, 325)
+        );
+        assert_eq!(state.hotkey_sequence_progress.pause.matched_chords, 1);
+        assert_eq!(
+            take_deferred_sequence_disambiguated_by_chord(&mut state, left, 300),
+            None
+        );
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, left, 300),
+            SequenceMatch::Triggered(HotkeySlot::Pause)
+        );
+        assert!(state.deferred_sequence_hotkey.is_none());
+    }
+
+    #[test]
+    fn repeated_single_does_not_preempt_middle_of_a_triple() {
+        let triple = triple_modifier_sequence(MOD_SHIFT.0, MODVK_LSHIFT);
+        let mut state = state_with_sequences(HotkeySequenceValues {
+            switch_layout: Some(HotkeySequence {
+                second: None,
+                third: None,
+                ..triple
+            }),
+            smart_last_word: Some(triple),
+            ..Default::default()
+        });
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, triple.first, 100),
+            SequenceMatch::Pending(HotkeySlot::SwitchLayout, 325)
+        );
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, triple.first, 200),
+            SequenceMatch::Consumed
+        );
+        assert_eq!(
+            state
+                .hotkey_sequence_progress
+                .smart_last_word
+                .matched_chords,
+            2
+        );
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, triple.first, 300),
+            SequenceMatch::Triggered(HotkeySlot::SmartLastWord)
+        );
+        assert!(state.deferred_sequence_hotkey.is_none());
+    }
+
+    #[test]
+    fn unrelated_suffix_does_not_delay_a_completed_double() {
+        let first = letter_chord(b'X');
+        let second = letter_chord(b'Y');
+        let double = HotkeySequence {
+            first,
+            second: Some(second),
+            third: None,
+            max_gap_ms: 1000,
+        };
+        let triple = HotkeySequence {
+            first: second,
+            second: Some(first),
+            third: Some(second),
+            max_gap_ms: 1000,
+        };
+        let mut state = state_with_sequences(HotkeySequenceValues {
+            last_word: Some(double),
+            smart_last_word: Some(triple),
+            ..Default::default()
+        });
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, first, 100),
+            SequenceMatch::Consumed
+        );
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, second, 200),
+            SequenceMatch::Triggered(HotkeySlot::LastWord)
+        );
+        assert_eq!(
+            state
+                .hotkey_sequence_progress
+                .smart_last_word
+                .matched_chords,
+            0
+        );
+    }
+
+    #[test]
+    fn shared_switch_waits_for_smart_triple_before_resolving_double() {
+        let mut cfg = config::Config {
+            smarter_hotkeys_enabled: true,
+            ..Default::default()
+        };
+        cfg.hotkey_switch_layout_sequence = cfg.hotkey_convert_last_word_sequence;
+        assert!(cfg.validate_hotkey_sequences().is_ok());
+        let chord = modifier_only_chord(MOD_SHIFT.0, MODVK_LSHIFT);
+        let mut state = state_with_sequences(HotkeySequenceValues::from_config(&cfg));
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, chord, 100),
+            SequenceMatch::Consumed
+        );
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, chord, 200),
+            SequenceMatch::Pending(HotkeySlot::SwitchLayout, 325)
+        );
+        assert_eq!(
+            try_match_any_sequence_slot(&mut state, chord, 300),
+            SequenceMatch::Triggered(HotkeySlot::SmartLastWord)
+        );
+        assert!(state.deferred_sequence_hotkey.is_none());
     }
 
     #[test]

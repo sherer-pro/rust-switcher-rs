@@ -47,6 +47,28 @@ pub struct HotkeySequence {
     pub max_gap_ms: u32,
 }
 
+pub(crate) fn chord_matches(template: HotkeyChord, input: HotkeyChord) -> bool {
+    template.mods == input.mods
+        && template.vk == input.vk
+        && (template.mods_vks == 0 || template.mods_vks == input.mods_vks)
+}
+
+pub(crate) fn chords_overlap(a: HotkeyChord, b: HotkeyChord) -> bool {
+    chord_matches(a, b) || chord_matches(b, a)
+}
+
+/// Shared actions require the same set of gestures. A side-specific chord
+/// overlaps a wildcard but still has its own, more specific route.
+pub(crate) fn same_binding(a: Option<HotkeySequence>, b: Option<HotkeySequence>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    a.first == b.first
+        && a.second == b.second
+        && a.third == b.third
+        && ((a.second.is_none() && a.third.is_none()) || a.max_gap_ms == b.max_gap_ms)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub delay_ms: u32,
@@ -83,6 +105,28 @@ pub struct Config {
     pub smart_hotkey_convert_last_sequence_sequence: Option<HotkeySequence>,
     #[serde(default = "default_smart_hotkey_convert_selection_sequence")]
     pub smart_hotkey_convert_selection_sequence: Option<HotkeySequence>,
+}
+
+impl Config {
+    /// Keep a conflicting profile available for editing without activating its bindings.
+    pub fn without_hotkeys(&self) -> Self {
+        Self {
+            hotkey_convert_last_word: None,
+            hotkey_convert_last_sequence: None,
+            hotkey_convert_selection: None,
+            hotkey_switch_layout: None,
+            hotkey_pause: None,
+            hotkey_convert_last_word_sequence: None,
+            hotkey_convert_last_sequence_sequence: None,
+            hotkey_pause_sequence: None,
+            hotkey_convert_selection_sequence: None,
+            hotkey_switch_layout_sequence: None,
+            smart_hotkey_convert_last_word_sequence: None,
+            smart_hotkey_convert_last_sequence_sequence: None,
+            smart_hotkey_convert_selection_sequence: None,
+            ..self.clone()
+        }
+    }
 }
 
 fn modifier_only_chord(mods: u32, mods_vks: u32) -> HotkeyChord {
@@ -194,9 +238,61 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-fn decode_config(path: &Path) -> io::Result<Config> {
+// Only these missing TOML keys have non-empty legacy defaults. Keep the
+// distinction between "never configured" and "cleared" at the file boundary.
+const DISABLED_SEQUENCES: &str = "disabled_sequences";
+type LegacySequence = (&'static str, fn(&mut Config));
+const LEGACY_SEQUENCES: [LegacySequence; 4] = [
+    ("hotkey_convert_last_sequence_sequence", |cfg| {
+        cfg.hotkey_convert_last_sequence_sequence = None
+    }),
+    ("smart_hotkey_convert_last_word_sequence", |cfg| {
+        cfg.smart_hotkey_convert_last_word_sequence = None
+    }),
+    ("smart_hotkey_convert_last_sequence_sequence", |cfg| {
+        cfg.smart_hotkey_convert_last_sequence_sequence = None
+    }),
+    ("smart_hotkey_convert_selection_sequence", |cfg| {
+        cfg.smart_hotkey_convert_selection_sequence = None
+    }),
+];
+
+fn invalid_profile(_: toml::de::Error) -> io::Error {
+    // TOML diagnostics can include entire source lines from a user profile.
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid TOML configuration")
+}
+
+fn read_table(path: &Path) -> io::Result<toml::Table> {
     let text = fs::read_to_string(path)?;
-    toml::from_str(&text).map_err(io::Error::other)
+    toml::from_str(&text).map_err(invalid_profile)
+}
+
+fn decode_config(table: &toml::Table) -> io::Result<Config> {
+    let mut cfg: Config = table.clone().try_into().map_err(invalid_profile)?;
+    if let Some(disabled) = table.get(DISABLED_SEQUENCES) {
+        let names: Vec<String> = disabled.clone().try_into().map_err(invalid_profile)?;
+        for name in names {
+            let Some((_, clear)) = LEGACY_SEQUENCES.iter().find(|(key, _)| *key == name) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Unknown disabled sequence",
+                ));
+            };
+            if table.contains_key(&name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Sequence is both configured and disabled",
+                ));
+            }
+            clear(&mut cfg);
+        }
+    }
+    Ok(cfg)
+}
+
+fn validate(cfg: &Config) -> io::Result<()> {
+    cfg.validate_hotkey_sequences()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
 /// Commit a complete file from the same directory. Never truncate the destination.
@@ -222,32 +318,61 @@ fn write_atomically(
     result.map(|_| ()).map_err(|error| error.error)
 }
 
-fn encode_and_store(path: &Path, cfg: &Config, overwrite: bool) -> io::Result<()> {
-    cfg.validate_hotkey_sequences()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+fn store_table(path: &Path, table: &toml::Table, overwrite: bool) -> io::Result<()> {
     // confy 2.0 used toml 0.9 despite the historical config.json filename.
-    let text = toml::to_string_pretty(cfg).map_err(io::Error::other)?;
+    let text = toml::to_string_pretty(table).map_err(io::Error::other)?;
     write_atomically(path, overwrite, |file| file.write_all(text.as_bytes()))
 }
 
-fn load_path(path: &Path) -> io::Result<Config> {
-    match decode_config(path) {
-        Ok(cfg) => Ok(cfg),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let cfg = Config::default();
-            match encode_and_store(path, &cfg, false) {
-                Ok(()) => Ok(cfg),
-                // Another instance won first creation. Read its complete settings.
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => decode_config(path),
-                Err(error) => Err(error),
-            }
-        }
-        Err(error) => Err(error),
+fn encode_and_store(path: &Path, cfg: &Config, overwrite: bool) -> io::Result<()> {
+    validate(cfg)?;
+    let mut table = toml::Table::try_from(cfg).map_err(io::Error::other)?;
+    let disabled: Vec<_> = LEGACY_SEQUENCES
+        .iter()
+        .filter(|(key, _)| !table.contains_key(*key))
+        .map(|(key, _)| toml::Value::from(*key))
+        .collect();
+    if !disabled.is_empty() {
+        table.insert(DISABLED_SEQUENCES.into(), toml::Value::Array(disabled));
     }
+    store_table(path, &table, overwrite)
+}
+
+fn load_table(path: &Path) -> io::Result<toml::Table> {
+    match read_table(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match encode_and_store(path, &Config::default(), false) {
+                Ok(()) => {}
+                // Another instance won first creation. Read its complete settings.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            read_table(path)
+        }
+        result => result,
+    }
+}
+
+fn load_path(path: &Path) -> io::Result<Config> {
+    decode_config(&load_table(path)?)
 }
 
 pub fn load() -> io::Result<Config> {
     load_path(&config_path()?)
+}
+
+pub fn load_validated() -> io::Result<Config> {
+    let cfg = load()?;
+    validate(&cfg)?;
+    Ok(cfg)
+}
+
+pub fn save_theme(dark: bool) -> io::Result<()> {
+    let path = config_path()?;
+    let mut table = load_table(&path)?;
+    validate(&decode_config(&table)?)?;
+    table.insert("theme_dark".into(), toml::Value::Boolean(dark));
+    store_table(&path, &table, true)
 }
 
 pub fn save(cfg: &Config) -> io::Result<()> {
@@ -281,7 +406,10 @@ mod atomic_tests {
         let path = dir.path().join("config.json");
         fs::write(&path, b"previous complete settings")?;
         // Deny FILE_SHARE_DELETE while permitting reads and writes.
-        let held = fs::OpenOptions::new().read(true).share_mode(3).open(&path)?;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)?;
         let result = write_atomically(&path, true, |file| file.write_all(b"replacement"));
         assert!(result.is_err());
         assert_eq!(fs::read(&path)?, b"previous complete settings");
@@ -313,11 +441,52 @@ mod atomic_tests {
     }
 
     #[test]
+    fn concurrent_initialization_returns_the_complete_winning_profile() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.json");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let competing_writer = scope.spawn(|| {
+                let alternate = Config {
+                    delay_ms: 321,
+                    theme_dark: true,
+                    ..Default::default()
+                };
+                barrier.wait();
+                encode_and_store(&path, &alternate, false)
+            });
+            barrier.wait();
+            let read = load_path(&path)?;
+            let wrote = competing_writer
+                .join()
+                .map_err(|_| io::Error::other("writer failed"))?;
+            if let Err(error) = &wrote {
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            }
+            assert_eq!(read.theme_dark, wrote.is_ok());
+            assert_eq!(
+                read.delay_ms,
+                if wrote.is_ok() {
+                    321
+                } else {
+                    CONVERSION_DELAY_MS
+                }
+            );
+            assert_eq!(read.theme_dark, load_path(&path)?.theme_dark);
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn malformed_existing_config_is_not_replaced_with_defaults() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.json");
         fs::write(&path, b"invalid = [")?;
-        assert!(load_path(&path).is_err());
+        assert_eq!(
+            load_path(&path).err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
         assert_eq!(fs::read(&path)?, b"invalid = [");
         Ok(())
     }

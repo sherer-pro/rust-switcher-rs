@@ -45,6 +45,25 @@ impl CacheState {
         self.pending.insert(code);
         true
     }
+
+    fn complete(&mut self, spec: &ModelSpec, result: io::Result<ProbabilityModel>, now: Instant) {
+        self.pending.remove(spec.code);
+        match result {
+            Ok(model) => {
+                self.ready.insert(spec.code, Arc::new(model));
+                self.failed.remove(spec.code);
+                tracing::debug!(language = spec.code, "layout model is ready");
+            }
+            Err(error) => {
+                self.failed.insert(spec.code, now);
+                tracing::debug!(
+                    language = spec.code,
+                    error = %error,
+                    "layout model unavailable; retaining deterministic fallback"
+                );
+            }
+        }
+    }
 }
 
 fn state() -> &'static Mutex<CacheState> {
@@ -53,8 +72,19 @@ fn state() -> &'static Mutex<CacheState> {
 }
 
 pub(super) fn model(spec: &'static ModelSpec) -> Option<Arc<ProbabilityModel>> {
+    model_in(state(), spec, Instant::now(), |spec| {
+        cache_loader().is_some_and(|sender| sender.try_send(spec).is_ok())
+    })
+}
+
+fn model_in(
+    cache: &Mutex<CacheState>,
+    spec: &'static ModelSpec,
+    now: Instant,
+    submit: impl FnOnce(&'static ModelSpec) -> bool,
+) -> Option<Arc<ProbabilityModel>> {
     {
-        let mut state = state()
+        let mut state = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(model) = state.ready.get(spec.code) {
@@ -65,17 +95,17 @@ pub(super) fn model(spec: &'static ModelSpec) -> Option<Arc<ProbabilityModel>> {
             state.ready.insert(spec.code, Arc::clone(&model));
             return Some(model);
         }
-        if !state.request(spec.code, Instant::now()) {
+        if !state.request(spec.code, now) {
             return None;
         }
     }
 
-    if cache_loader().is_none_or(|sender| sender.try_send(spec).is_err()) {
-        let mut state = state()
+    if !submit(spec) {
+        let mut state = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.pending.remove(spec.code);
-        state.failed.insert(spec.code, Instant::now());
+        state.failed.insert(spec.code, now);
     }
     None
 }
@@ -90,25 +120,10 @@ fn cache_loader() -> Option<&'static SyncSender<&'static ModelSpec>> {
                 .spawn(move || {
                     while let Ok(spec) = receiver.recv() {
                         let result = load_external_model(spec);
-                        let mut state = state()
+                        state()
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.pending.remove(spec.code);
-                        match result {
-                            Ok(model) => {
-                                state.ready.insert(spec.code, Arc::new(model));
-                                state.failed.remove(spec.code);
-                                tracing::debug!(language = spec.code, "layout model is ready");
-                            }
-                            Err(error) => {
-                                state.failed.insert(spec.code, Instant::now());
-                                tracing::debug!(
-                                    language = spec.code,
-                                    error = %error,
-                                    "layout model unavailable; retaining deterministic fallback"
-                                );
-                            }
-                        }
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .complete(spec, result, Instant::now());
                     }
                 });
             spawned.ok().map(|_| sender)
@@ -121,11 +136,14 @@ fn cache_file(spec: &ModelSpec) -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
-    Ok(root
-        .join("RustSwitcher")
+    Ok(cache_file_in(&root, spec))
+}
+
+fn cache_file_in(root: &Path, spec: &ModelSpec) -> PathBuf {
+    root.join("RustSwitcher")
         .join("models")
         .join(spec.sha256)
-        .join(format!("{}.fst", spec.code)))
+        .join(format!("{}.fst", spec.code))
 }
 
 fn load_external_model(spec: &ModelSpec) -> io::Result<ProbabilityModel> {
@@ -175,7 +193,6 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-#[cfg(not(test))]
 fn embedded_bytes(spec: &ModelSpec) -> Option<&'static [u8]> {
     let directory = match spec.code {
         "en" => lingua_english_language_model::ENGLISH_MODELS_DIRECTORY,
@@ -186,7 +203,20 @@ fn embedded_bytes(spec: &ModelSpec) -> Option<&'static [u8]> {
 }
 
 #[cfg(test)]
-fn embedded_bytes(spec: &ModelSpec) -> Option<&'static [u8]> {
+pub(super) fn prepare_fixture(spec: &'static ModelSpec) {
+    if embedded_bytes(spec).is_some() {
+        return;
+    }
+    let bytes = fixture_bytes(spec).expect("model fixture missing");
+    let model = Map::new(Cow::Borrowed(bytes)).expect("invalid model fixture");
+    state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .complete(spec, Ok(model), Instant::now());
+}
+
+#[cfg(test)]
+fn fixture_bytes(spec: &ModelSpec) -> Option<&'static [u8]> {
     let directory = match spec.code {
         "af" => lingua_afrikaans_language_model::AFRIKAANS_MODELS_DIRECTORY,
         "sq" => lingua_albanian_language_model::ALBANIAN_MODELS_DIRECTORY,
@@ -283,6 +313,16 @@ mod tests {
     }
 
     #[test]
+    fn test_build_uses_the_same_two_bundled_models() {
+        let bundled: Vec<_> = MODELS
+            .iter()
+            .filter(|spec| embedded_bytes(spec).is_some())
+            .map(|spec| spec.code)
+            .collect();
+        assert_eq!(bundled, ["en", "ru"]);
+    }
+
+    #[test]
     fn every_manifest_matches_its_published_model_crate() {
         assert_eq!(MODELS.len(), 75);
         let mut codes = HashSet::new();
@@ -296,7 +336,7 @@ mod tests {
             );
             assert_eq!(spec.iso_639_3.len(), 3);
             assert_eq!(spec.sha256.len(), 64);
-            let bytes = embedded_bytes(spec).expect("model fixture missing");
+            let bytes = fixture_bytes(spec).expect("model fixture missing");
             assert!(verify_payload(spec, bytes).is_ok(), "{}", spec.code);
             assert!(Map::new(bytes).is_ok(), "{}", spec.code);
         }
@@ -341,15 +381,58 @@ mod tests {
     }
 
     #[test]
-    fn cache_requests_are_deduplicated_and_failed_reads_have_a_cooldown() {
-        let now = Instant::now();
-        let mut state = CacheState::default();
-        assert!(state.request("de", now));
-        assert!(!state.request("de", now));
-        state.pending.remove("de");
-        state.failed.insert("de", now);
-        assert!(!state.request("de", now + Duration::from_secs(1)));
-        assert!(state.request("de", now + RETRY_DELAY));
+    fn ranking_waits_for_one_verified_external_read_and_retries_after_five_minutes()
+    -> io::Result<()> {
+        use super::super::{Candidate, RankingMode, rank_with_models};
+
+        let german = language_for_tag("de-DE").expect("German manifest missing");
+        let directory = tempfile::tempdir()?;
+        let path = cache_file_in(directory.path(), german);
+        let valid = fixture_bytes(german).expect("German test fixture missing");
+        let mut corrupt = valid.to_vec();
+        corrupt[0] ^= 0xff;
+        let candidates =
+            [("привет", "ru"), ("ghbdtn", "en"), ("ghbdtn", "de")].map(|(text, tag)| Candidate {
+                text: text.to_owned(),
+                language: Some(tag.to_owned()),
+            });
+        let cache = Mutex::new(CacheState::default());
+        let (sender, receiver) = mpsc::sync_channel(MODELS.len());
+        let rank_at = |now, candidates: &[Candidate]| {
+            rank_with_models("ghbdtn", candidates, RankingMode::Manual, |spec| {
+                model_in(&cache, spec, now, |spec| sender.try_send(spec).is_ok())
+            })
+        };
+        let mut now = Instant::now();
+        assert_eq!(rank_at(now, &candidates[..2]), Some(0));
+        assert!(receiver.try_recv().is_err());
+        for contents in [None, Some(corrupt.as_slice()), Some(valid)] {
+            if let Some(bytes) = contents {
+                fs::create_dir_all(path.parent().expect("cache directory"))?;
+                fs::write(&path, bytes)?;
+            }
+            // Hold the worker at dequeue until both requests have arrived.
+            assert_eq!(rank_at(now, &candidates), None);
+            assert_eq!(rank_at(now, &candidates), None);
+            let spec = receiver.try_recv().expect("expected one DE lookup");
+            assert_eq!(spec.code, "de");
+            assert!(receiver.try_recv().is_err());
+            let result = load_cached_model(&path, spec);
+            let success = contents == Some(valid);
+            assert_eq!(result.is_ok(), success);
+            cache.lock().expect("cache").complete(spec, result, now);
+            assert_eq!(fs::read(&path).ok().as_deref(), contents);
+            assert_eq!(rank_at(now, &candidates), success.then_some(0));
+            now += Duration::from_secs(300);
+            assert_eq!(
+                rank_at(now - Duration::from_millis(1), &candidates),
+                success.then_some(0)
+            );
+            assert!(receiver.try_recv().is_err());
+        }
+        assert_eq!(rank_at(now, &candidates), Some(0));
+        assert!(receiver.try_recv().is_err());
+        Ok(())
     }
 
     #[test]

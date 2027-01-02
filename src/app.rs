@@ -21,6 +21,19 @@ pub enum RuntimeCommand {
     AutoconvertLastWord,
 }
 
+/// Captured once, before a prefix timer or queued notification can change owners.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TriggerStamp {
+    pub target: Option<crate::domain::text::FocusTarget>,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueuedCommand {
+    pub command: RuntimeCommand,
+    pub stamp: TriggerStamp,
+}
+
 #[derive(Debug, Clone)]
 pub struct UiError {
     pub title: String,
@@ -101,6 +114,20 @@ pub struct HotkeySequenceValues {
 }
 
 impl HotkeySequenceValues {
+    pub fn pause_conflicts(&self) -> bool {
+        [
+            self.last_word,
+            self.last_sequence,
+            self.selection,
+            self.switch_layout,
+            self.smart_last_word,
+            self.smart_last_sequence,
+            self.smart_selection,
+        ]
+        .into_iter()
+        .any(|other| config::same_binding(self.pause, other))
+    }
+
     pub fn from_config(cfg: &config::Config) -> Self {
         let mut values = Self::from_config_all(cfg);
         if !cfg.autoconvert_feature_enabled {
@@ -209,10 +236,13 @@ pub struct SequenceProgress {
 #[derive(Debug, Clone, Copy)]
 pub struct DeferredSequenceHotkey {
     pub slot: HotkeySlot,
+    pub(crate) stamp: TriggerStamp,
+    pub(crate) deadline_ms: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct HotkeySequenceProgress {
+    pub(crate) origin: Option<TriggerStamp>,
     pub last_word: SequenceProgress,
     pub last_sequence: SequenceProgress,
     pub pause: SequenceProgress,
@@ -225,7 +255,7 @@ pub struct HotkeySequenceProgress {
 
 /// Per-window state used throughout the application.
 ///
-/// Stored in window user data. Contains handles of child controls and UI resources.
+/// Owned by the UI thread until the main window is detached.
 #[derive(Debug, Default)]
 pub struct AppState {
     /// Font used for all controls. Assigned after window creation.
@@ -266,12 +296,12 @@ pub struct AppState {
     pub deferred_sequence_hotkey: Option<DeferredSequenceHotkey>,
 
     /// Serialized runtime commands triggered by hotkeys/autoconvert.
-    pub pending_runtime_commands: VecDeque<RuntimeCommand>,
+    pub(crate) pending_runtime_commands: VecDeque<QueuedCommand>,
+    pub runtime_command_posted: bool,
     pub runtime_command_running: bool,
 
-    pub active_switch_layout_sequence: Option<config::HotkeySequence>,
-    pub switch_layout_waiting_second: bool,
-    pub switch_layout_first_tick_ms: u64,
+    pub start_minimized: bool,
+    pub registrations: crate::input::hotkeys::Registrations,
 
     pub current_theme_dark: bool,
     // Cached theme brushes (must be deleted on window destroy)
@@ -301,12 +331,13 @@ impl AppState {
         self.hotkey_sequence_progress.pause = SequenceProgress::default();
 
         if cancelled_deferred_pause {
+            self.hotkey_sequence_progress = Default::default();
             self.deferred_sequence_hotkey = None;
         }
 
         self.pending_runtime_commands.retain(|command| {
             !matches!(
-                command,
+                command.command,
                 RuntimeCommand::AutoconvertLastWord
                     | RuntimeCommand::Hotkey(HotkeyAction::PauseToggle)
             )
@@ -455,12 +486,18 @@ mod tests {
             },
             deferred_sequence_hotkey: Some(DeferredSequenceHotkey {
                 slot: HotkeySlot::Pause,
+                stamp: TriggerStamp::default(),
+                deadline_ms: 325,
             }),
             pending_runtime_commands: [
                 RuntimeCommand::AutoconvertLastWord,
                 RuntimeCommand::Hotkey(HotkeyAction::PauseToggle),
                 RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord),
             ]
+            .map(|command| QueuedCommand {
+                command,
+                stamp: TriggerStamp::default(),
+            })
             .into(),
             ..Default::default()
         };
@@ -480,7 +517,7 @@ mod tests {
             state
                 .pending_runtime_commands
                 .iter()
-                .copied()
+                .map(|queued| queued.command)
                 .collect::<Vec<_>>(),
             vec![RuntimeCommand::Hotkey(HotkeyAction::ConvertLastWord)]
         );

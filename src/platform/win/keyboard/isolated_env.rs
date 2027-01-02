@@ -4,7 +4,7 @@ use crate::{
     app::{AppState, HotkeySequenceValues, HotkeySlot},
     config::{HotkeyChord, HotkeySequence, MODVK_LALT, MODVK_LSHIFT, MODVK_RCTRL},
     platform::win::keyboard::sequence::{
-        DEFERRED_SEQUENCE_DISAMBIGUATION_MS, SequenceMatch,
+        DEFERRED_SEQUENCE_DISAMBIGUATION_MS, SequenceMatch, take_deferred_sequence,
         take_deferred_sequence_disambiguated_by_chord, try_match_any_sequence_slot,
     },
 };
@@ -48,12 +48,7 @@ impl IsolatedHotkeyEnv {
     }
 
     pub(crate) fn fire_deferred_timeout(&mut self) -> Option<HotkeySlot> {
-        let slot = self
-            .state
-            .deferred_sequence_hotkey
-            .take()
-            .map(|deferred| deferred.slot)?;
-        self.state.hotkey_sequence_progress = Default::default();
+        let slot = take_deferred_sequence(&mut self.state)?.slot;
         self.fired.push(slot);
         Some(slot)
     }
@@ -66,13 +61,11 @@ impl IsolatedHotkeyEnv {
         if let Some(slot) =
             take_deferred_sequence_disambiguated_by_chord(&mut self.state, chord, now_ms)
         {
-            self.state.hotkey_sequence_progress = Default::default();
             self.fired.push(slot);
         }
 
         let result = try_match_any_sequence_slot(&mut self.state, chord, now_ms);
         if let SequenceMatch::Triggered(slot) = result {
-            self.state.deferred_sequence_hotkey = None;
             self.fired.push(slot);
         }
         result
@@ -100,6 +93,71 @@ fn modifier_sequence(mods: u32, mods_vks: u32, len: usize) -> HotkeySequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn third_shift_requires_an_unexpired_wait_even_if_timer_delivery_is_late() {
+        for (elapsed, timer_first) in [
+            (324, false),
+            (325, false),
+            (325, true),
+            (326, false),
+            (326, true),
+        ] {
+            let mut env = IsolatedHotkeyEnv::with_default_overlap_sequences();
+            env.tap_left_shift(100);
+            env.tap_left_shift(200);
+            if timer_first {
+                assert_eq!(env.fire_deferred_timeout(), Some(HotkeySlot::LastWord));
+            }
+            let result = env.tap_left_shift(200 + elapsed);
+            if elapsed < 325 {
+                assert_eq!(result, SequenceMatch::Triggered(HotkeySlot::SmartLastWord));
+                assert_eq!(env.fired(), &[HotkeySlot::SmartLastWord]);
+                assert_eq!(
+                    env.state
+                        .hotkey_sequence_progress
+                        .smart_last_word
+                        .matched_chords,
+                    0
+                );
+            } else {
+                assert_eq!(result, SequenceMatch::Consumed);
+                assert_eq!(env.fired(), &[HotkeySlot::LastWord]);
+                assert_eq!(
+                    env.state
+                        .hotkey_sequence_progress
+                        .smart_last_word
+                        .matched_chords,
+                    1
+                );
+            }
+            assert_eq!(env.fire_deferred_timeout(), None);
+        }
+    }
+
+    #[test]
+    fn ordinary_key_cancels_prefix_progress_but_does_not_dispatch_the_pending_double() {
+        let mut env = IsolatedHotkeyEnv::with_default_overlap_sequences();
+        env.tap_left_shift(100);
+        env.tap_left_shift(200);
+        let key = HotkeyChord {
+            mods: 0,
+            mods_vks: 0,
+            vk: Some(u32::from(b'A')),
+        };
+        assert_eq!(env.tap(key, 300), SequenceMatch::NoMatch);
+        assert!(env.fired().is_empty());
+        assert_eq!(
+            env.state
+                .hotkey_sequence_progress
+                .smart_last_word
+                .matched_chords,
+            0
+        );
+        assert_eq!(env.fire_deferred_timeout(), Some(HotkeySlot::LastWord));
+        assert_eq!(env.tap_left_shift(600), SequenceMatch::Consumed);
+        assert_eq!(env.fired(), &[HotkeySlot::LastWord]);
+    }
 
     #[test]
     fn isolated_env_triple_shift_cancels_deferred_double_shift() {
@@ -232,10 +290,7 @@ mod tests {
                 DEFERRED_SEQUENCE_DISAMBIGUATION_MS
             )
         );
-        assert_eq!(
-            env.fire_deferred_timeout(),
-            Some(HotkeySlot::LastSequence)
-        );
+        assert_eq!(env.fire_deferred_timeout(), Some(HotkeySlot::LastSequence));
 
         assert_eq!(
             env.fired(),

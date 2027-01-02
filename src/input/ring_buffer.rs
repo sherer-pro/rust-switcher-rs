@@ -1,7 +1,10 @@
-#[cfg(windows)]
-use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::MutexGuard;
+#[cfg(windows)]
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use std::{
     collections::VecDeque,
     sync::{Mutex, OnceLock},
@@ -31,6 +34,16 @@ use windows::Win32::{
 };
 
 static JOURNAL: OnceLock<Mutex<InputJournal>> = OnceLock::new();
+// Not part of a cached journal: switching back to a field cannot revive the
+// generation of an old physical gesture. Replaying a conversion leaves it alone.
+#[cfg(windows)]
+static PHYSICAL_EDIT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn physical_edit_generation() -> u64 {
+    PHYSICAL_EDIT_GENERATION.load(Ordering::Acquire)
+}
+
 const DEFAULT_CAPACITY_CHARS: usize = 4096;
 #[cfg(windows)]
 static JOURNAL_CACHE: OnceLock<Mutex<HashMap<FocusCacheKey, CachedJournal>>> = OnceLock::new();
@@ -183,6 +196,9 @@ struct InputJournal {
     last_fg_hwnd: isize,
     #[cfg(windows)]
     last_focus_key: Option<FocusCacheKey>,
+    // The remaining prefix is incomplete while a command owns the removed runs.
+    #[cfg(windows)]
+    extracted: Option<u64>,
 }
 
 impl InputJournal {
@@ -200,6 +216,8 @@ impl InputJournal {
             last_fg_hwnd: 0,
             #[cfg(windows)]
             last_focus_key: None,
+            #[cfg(windows)]
+            extracted: None,
         }
     }
 
@@ -212,6 +230,10 @@ impl InputJournal {
         self.capture_unavailable = false;
         self.pending_dead_key = false;
         self.prefix_truncated = false;
+        #[cfg(windows)]
+        {
+            self.extracted = None;
+        }
     }
 
     fn append_segment_end(
@@ -317,6 +339,10 @@ impl InputJournal {
     }
 
     fn push_run(&mut self, run: InputRun) {
+        #[cfg(windows)]
+        {
+            self.extracted = None;
+        }
         self.insert_run_before_caret(run);
     }
 
@@ -443,6 +469,22 @@ impl InputJournal {
     }
 
     #[cfg(windows)]
+    fn lose_capture(&mut self) {
+        self.clear();
+        self.capture_unavailable = true;
+        layout_decode::reset();
+        if self.last_focus_key.is_none() {
+            // Evict now, before an explicit invalidation can forget which
+            // window contained the unknown edit. It may affect any of its fields.
+            with_journal_cache_mut(|cache| {
+                cache.retain(|old, _| {
+                    self.last_fg_hwnd != 0 && old.foreground_hwnd != self.last_fg_hwnd
+                });
+            });
+        }
+    }
+
+    #[cfg(windows)]
     fn accept_decoded_focus(&mut self, captured: FocusCacheKey) -> bool {
         if self
             .last_focus_key
@@ -452,9 +494,7 @@ impl InputJournal {
         }
         // A worker result belongs to the field in which its key was captured.
         // Do not insert it into a new field after a focus switch during decoding.
-        self.clear();
-        self.capture_unavailable = true;
-        layout_decode::reset();
+        self.lose_capture();
         false
     }
 
@@ -463,14 +503,14 @@ impl InputJournal {
         if raw == self.last_fg_hwnd && key == self.last_focus_key {
             return;
         }
-        let unknown_window_input = self.last_fg_hwnd == 0 && self.capture_unavailable;
+        let unknown_window_input = self.last_focus_key.is_none() && self.capture_unavailable;
 
+        // Only continuous, confirmed focus may ignore a changing caret. Moving
+        // through a missing signature first parks the old journal in the cache;
+        // resuming it requires the exact original key and the normal TTL.
         if raw == self.last_fg_hwnd
-            && match (self.last_focus_key, key) {
-                (Some(prev), Some(next)) => same_focus_identity(prev, next),
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => true,
-            }
+            && let (Some(prev), Some(next)) = (self.last_focus_key, key)
+            && same_focus_identity(prev, next)
         {
             self.last_focus_key = key;
             return;
@@ -479,15 +519,15 @@ impl InputJournal {
         // Decoder composition is discarded when keyboard focus changes. Never
         // restore a cached journal as if its abandoned dead key could resume.
         if self.pending_dead_key {
-            self.clear();
-            self.capture_unavailable = true;
-            layout_decode::reset();
+            self.lose_capture();
         }
 
         with_journal_cache_mut(|cache| {
             prune_stale_foreground_cache(cache, now_ms);
 
-            if self.last_fg_hwnd != 0
+            // Never cache just the prefix left by an interrupted extraction.
+            if self.extracted.is_none()
+                && self.last_fg_hwnd != 0
                 && let Some(last_key) = self.last_focus_key
             {
                 cache.insert(
@@ -499,28 +539,23 @@ impl InputJournal {
                 );
             }
 
-            if raw == 0 {
-                self.clear();
-                self.last_fg_hwnd = 0;
-                self.last_focus_key = None;
-                return;
-            }
-
-            if let Some(key) = key
-                && let Some(cached) = cache.remove(&key)
-            {
-                *self = cached.journal;
-                if unknown_window_input {
-                    self.clear();
-                    self.capture_unavailable = true;
+            if let Some(key) = key {
+                let cached = cache.remove(&key);
+                // Once the field is active, a stale snapshot at a different
+                // caret must never be restored by a subsequent focus change.
+                cache.retain(|old, _| !same_focus_identity(*old, key));
+                if let Some(cached) = cached
+                    && !unknown_window_input
+                {
+                    *self = cached.journal;
+                    self.enforce_cap_chars();
+                    return;
                 }
-                self.last_fg_hwnd = raw;
-                self.last_focus_key = Some(key);
-                self.enforce_cap_chars();
-                return;
             }
 
             self.clear();
+            // A second gap (even a null foreground) must not turn a missed
+            // first character into permission to convert the rest of a word.
             self.capture_unavailable = unknown_window_input;
             self.last_fg_hwnd = raw;
             self.last_focus_key = key;
@@ -1050,11 +1085,7 @@ fn capture_decode_result(
 
 #[cfg(windows)]
 fn mark_capture_unavailable() {
-    layout_decode::reset();
-    with_journal_mut(|journal| {
-        journal.clear();
-        journal.capture_unavailable = true;
-    });
+    with_journal_mut(InputJournal::lose_capture);
 }
 
 #[cfg(windows)]
@@ -1068,7 +1099,19 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
     if is_modifier_vk(vk) {
         return None;
     }
-    with_journal_mut(InputJournal::invalidate_if_foreground_changed);
+    // Advance before decoding, including the paths that cannot decode a key,
+    // navigation, edits and shortcuts. Modifier taps do not change the text.
+    let generation = PHYSICAL_EDIT_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    with_journal_mut(|j| {
+        j.invalidate_if_foreground_changed();
+        if j.extracted.is_some() {
+            // The input is in the same field, but its previous suffix is
+            // unknown until a boundary. Do not append it to the old prefix.
+            j.lose_capture();
+        }
+    });
 
     enum JournalAction {
         Clear,
@@ -1130,7 +1173,16 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
     }
 
     with_journal_mut(|j| {
+        if physical_edit_generation() != generation {
+            output = None;
+            return;
+        }
         j.invalidate_if_foreground_changed();
+        if j.last_focus_key.is_none() {
+            j.lose_capture();
+            output = None;
+            return;
+        }
         if let Some(focus) = decoded_focus
             && !j.accept_decoded_focus(focus)
         {
@@ -1139,9 +1191,7 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
         }
         if let Some(action) = action {
             if j.pending_dead_key && matches!(vk, VK_LEFT | VK_RIGHT | VK_END) {
-                j.clear();
-                j.capture_unavailable = true;
-                layout_decode::reset();
+                j.lose_capture();
                 return;
             }
             match action {
@@ -1181,18 +1231,28 @@ pub fn record_keydown(kb: &KBDLLHOOKSTRUCT, vk: u32) -> Option<String> {
     output
 }
 
-#[must_use]
-pub fn take_last_layout_run_with_suffix() -> Option<(InputRun, Vec<InputRun>)> {
+fn extract<T>(take: impl FnOnce(&mut InputJournal) -> Option<T>) -> Option<T> {
     with_journal_mut(|j| {
         #[cfg(windows)]
         if j.last_fg_hwnd != 0 {
             j.invalidate_if_foreground_changed();
+            j.last_focus_key?;
         }
         if j.pending_dead_key || j.capture_unavailable {
             return None;
         }
-        j.take_last_layout_run_with_suffix()
+        let payload = take(j)?;
+        #[cfg(windows)]
+        {
+            j.extracted = Some(physical_edit_generation());
+        }
+        Some(payload)
     })
+}
+
+#[must_use]
+pub fn take_last_layout_run_with_suffix() -> Option<(InputRun, Vec<InputRun>)> {
+    extract(InputJournal::take_last_layout_run_with_suffix)
 }
 
 #[cfg(test)]
@@ -1209,16 +1269,7 @@ pub fn take_last_programmatic_sequence_with_suffix() -> Option<(Vec<InputRun>, V
 
 #[must_use]
 pub fn take_last_sequence_with_suffix() -> Option<(Vec<InputRun>, Vec<InputRun>)> {
-    with_journal_mut(|j| {
-        #[cfg(windows)]
-        if j.last_fg_hwnd != 0 {
-            j.invalidate_if_foreground_changed();
-        }
-        if j.pending_dead_key || j.capture_unavailable {
-            return None;
-        }
-        j.take_last_sequence_with_suffix()
-    })
+    extract(InputJournal::take_last_sequence_with_suffix)
 }
 
 #[cfg(test)]
@@ -1264,18 +1315,38 @@ pub fn runs_snapshot() -> Vec<InputRun> {
 
 #[cfg(any(test, windows))]
 pub fn invalidate() {
-    #[cfg(windows)]
-    layout_decode::reset();
+    let _ = finish_extraction(None, false);
+}
+
+/// A lost owner can neither restore the extracted text nor discard a newer
+/// field. Only an unconditional invalidation is allowed to bypass ownership.
+#[cfg(any(test, windows))]
+pub(crate) fn finish_extraction(owner: Option<u64>, keep: bool) -> bool {
     with_journal_mut(|j| {
+        #[cfg(windows)]
+        {
+            if let Some(generation) = owner {
+                if j.extracted != Some(generation) || physical_edit_generation() != generation {
+                    return false;
+                }
+                if keep {
+                    j.extracted = None;
+                    return true;
+                }
+            }
+            PHYSICAL_EDIT_GENERATION.fetch_add(1, Ordering::AcqRel);
+            layout_decode::reset();
+        }
+        #[cfg(not(windows))]
+        let _ = (owner, keep);
         j.clear();
         #[cfg(windows)]
         {
             j.last_fg_hwnd = 0;
             j.last_focus_key = None;
         }
-    });
-    #[cfg(all(test, windows))]
-    clear_foreground_cache_for_test();
+        false
+    })
 }
 
 #[cfg(all(test, windows))]
@@ -1289,6 +1360,25 @@ pub fn clear_secure_input_data() {
     invalidate();
     #[cfg(windows)]
     with_journal_cache_mut(HashMap::clear);
+}
+
+#[cfg(all(test, windows))]
+fn foreground_fixture() -> impl Drop {
+    struct Fixture {
+        _guard: MutexGuard<'static, ()>,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            invalidate();
+            clear_foreground_cache_for_test();
+        }
+    }
+    let fixture = Fixture {
+        _guard: test_guard(),
+    };
+    invalidate();
+    clear_foreground_cache_for_test();
+    fixture
 }
 
 #[cfg(test)]
@@ -1308,15 +1398,29 @@ mod secure_clear_tests {
 
     #[cfg(windows)]
     #[test]
-    fn secure_clear_prevents_restoring_cached_control_text() {
-        let _guard = test_guard();
+    fn ordinary_invalidation_preserves_other_cached_controls() {
+        let _guard = foreground_fixture();
+        test_switch_foreground(101, 1_000);
+        push_text("cached");
+        test_switch_foreground(202, 1_100);
+        assert!(with_journal_cache_mut(|cache| !cache.is_empty()));
         invalidate();
+        test_switch_foreground(101, 1_200);
+        assert_eq!(runs_snapshot()[0].text, "cached");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secure_clear_prevents_restoring_cached_control_text() {
+        let _guard = foreground_fixture();
         test_switch_foreground(101, 1_000);
         push_text("cached-sensitive-input");
         test_switch_foreground(202, 1_100);
         push_text("active-sensitive-input");
+        assert!(with_journal_cache_mut(|cache| !cache.is_empty()));
 
         clear_secure_input_data();
+        assert!(with_journal_cache_mut(|cache| cache.is_empty()));
         assert!(runs_snapshot().is_empty());
         test_switch_foreground(101, 1_200);
         assert!(runs_snapshot().is_empty());
@@ -1983,9 +2087,7 @@ mod tests {
 
     #[test]
     fn foreground_switch_restores_recent_window_journal() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
 
         test_switch_foreground(1001, 1_000);
         push_run(test_run("first", LayoutTag::En));
@@ -2017,9 +2119,7 @@ mod tests {
 
     #[test]
     fn foreground_switch_drops_stale_window_journal_after_ttl() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
 
         test_switch_foreground(1001, 1_000);
         push_run(test_run("stale", LayoutTag::En));
@@ -2033,9 +2133,7 @@ mod tests {
 
     #[test]
     fn foreground_switch_requires_matching_caret_signature_to_restore() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
 
         test_switch_foreground_at(1001, 10, 1_000);
         push_run(test_run("first", LayoutTag::En));
@@ -2050,9 +2148,7 @@ mod tests {
 
     #[test]
     fn foreground_switch_same_control_caret_movement_keeps_current_session() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
 
         test_switch_foreground_at(1001, 10, 1_000);
         push_run(test_run("first", LayoutTag::En));
@@ -2083,9 +2179,7 @@ mod tests {
 
     #[test]
     fn foreground_switch_restores_distinct_controls_in_same_window() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
 
         test_switch_foreground_control(1001, 11, 21, 10, 1_000);
         push_run(test_run("first", LayoutTag::En));
@@ -2115,7 +2209,7 @@ mod tests {
 
     #[test]
     fn foreground_switch_same_control_caret_recreation_keeps_first_glyph() {
-        let _guard = test_guard();
+        let _guard = foreground_fixture();
         for (first, rest) in [("g", "hbdtn"), (".", "ghbdtn"), (".", "")] {
             invalidate();
             test_switch_foreground_control(1001, 11, 21, 10, 1_000);
@@ -2137,8 +2231,7 @@ mod tests {
 
     #[test]
     fn foreground_switch_new_control_with_same_caret_owner_starts_empty() {
-        let _guard = test_guard();
-        invalidate();
+        let _guard = foreground_fixture();
         test_switch_foreground_control(1001, 11, 21, 10, 1_000);
         push_run(test_run("source-must-stay", LayoutTag::En));
 
@@ -2182,9 +2275,7 @@ mod tests {
 
     #[test]
     fn native_input_unknown_first_target_never_exposes_a_later_suffix() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
         test_switch_foreground_without_signature(0, 1_000);
         mark_capture_unavailable();
         test_switch_foreground_control(1001, 11, 21, 10, 1_001);
@@ -2197,9 +2288,7 @@ mod tests {
 
     #[test]
     fn native_input_worker_result_keeps_caret_changes_but_rejects_another_field() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
         test_switch_foreground_control(1001, 11, 21, 10, 1_000);
         let captured = with_journal(|journal| journal.last_focus_key.unwrap());
         push_run(test_run("g", LayoutTag::En));
@@ -2222,9 +2311,7 @@ mod tests {
 
     #[test]
     fn native_input_focus_cache_does_not_resume_abandoned_dead_key() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
         test_switch_foreground_control(1001, 11, 21, 10, 1_000);
         push_run(test_run("prefix", LayoutTag::En));
         with_journal_mut(|journal| journal.pending_dead_key = true);
@@ -2240,10 +2327,134 @@ mod tests {
     }
 
     #[test]
-    fn foreground_switch_without_signature_keeps_current_session_but_does_not_restore() {
-        let _guard = test_guard();
+    fn interrupted_extraction_does_not_cache_a_partial_prefix() {
+        let _guard = foreground_fixture();
+        push_text("old prefix A");
+        let (word, _) = take_last_layout_run_with_suffix().unwrap();
+        assert_eq!(word.text, "A");
+        let generation = physical_edit_generation();
+        // Install a synthetic focus identity without querying the desktop.
+        with_journal_mut(|journal| {
+            journal.last_fg_hwnd = 1001;
+            journal.last_focus_key = focus_key_for_test(1001, 0);
+        });
+        test_switch_foreground(1002, 1_001);
+        push_text("B");
+        assert!(!finish_extraction(Some(generation), false));
+        assert_eq!(runs_snapshot()[0].text, "B");
+        test_switch_foreground(1001, 1_002);
+        assert!(runs_snapshot().is_empty());
+    }
+
+    #[test]
+    fn physical_edit_generation_does_not_change_with_replay_or_cache_switches() {
+        let _guard = foreground_fixture();
+        let before = physical_edit_generation();
+        test_switch_foreground(1001, 1_000);
+        push_run(test_programmatic_text("test", LayoutTag::Native(1)));
+        test_switch_foreground(1002, 1_001);
+        test_switch_foreground(1001, 1_002);
+        assert_eq!(physical_edit_generation(), before);
+        let kb = KBDLLHOOKSTRUCT::default();
+        assert!(record_keydown(&kb, u32::from(VK_LSHIFT.0)).is_none());
+        assert_eq!(physical_edit_generation(), before);
+        assert!(record_keydown(&kb, u32::from(VK_TAB.0)).is_none());
+        let after_tab = physical_edit_generation();
+        assert_ne!(after_tab, before);
         invalidate();
-        clear_foreground_cache_for_test();
+        let after_reset = physical_edit_generation();
+        assert_ne!(after_reset, after_tab);
+        clear_secure_input_data();
+        assert_ne!(physical_edit_generation(), after_reset);
+    }
+
+    #[test]
+    fn foreground_switch_missing_focus_does_not_transfer_a_word_to_another_control() {
+        let _guard = foreground_fixture();
+        for gap in [false, true] {
+            invalidate();
+            clear_foreground_cache_for_test();
+            test_switch_foreground_control(1001, 11, 21, 10, 1_000);
+            push_run(test_run("abc", LayoutTag::En));
+            if gap {
+                test_switch_foreground_without_signature(1001, 1_001);
+            }
+            test_switch_foreground_control(1001, 12, 22, 10, 1_002);
+            with_journal_mut(|j| {
+                assert!(j.take_last_layout_run_with_suffix().is_none());
+                assert!(j.take_last_sequence_with_suffix().is_none());
+                j.push_text_internal("b", LayoutTag::En, RunOrigin::Physical);
+                let (word, _) = j.take_last_layout_run_with_suffix().unwrap();
+                assert_eq!(word.text, "b");
+            });
+        }
+    }
+
+    #[test]
+    fn foreground_switch_missing_focus_requires_exact_restoration_without_unknown_edits() {
+        let _guard = foreground_fixture();
+        for (next_caret, edited, restores) in
+            [(21, false, true), (22, false, false), (21, true, false)]
+        {
+            invalidate();
+            clear_foreground_cache_for_test();
+            test_switch_foreground_control(1001, 11, 21, 10, 1_000);
+            push_run(test_run("abc", LayoutTag::En));
+            test_switch_foreground_without_signature(1001, 1_001);
+            with_journal_mut(|j| {
+                assert!(j.take_last_layout_run_with_suffix().is_none());
+                assert!(j.take_last_sequence_with_suffix().is_none());
+            });
+            if edited {
+                mark_capture_unavailable();
+            }
+            test_switch_foreground_control(1001, 11, next_caret, 10, 1_002);
+            assert_eq!(runs_snapshot().len(), usize::from(restores));
+            if edited {
+                with_journal_mut(|j| {
+                    j.push_text_internal("suffix", LayoutTag::En, RunOrigin::Physical);
+                    assert!(j.runs.is_empty());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_edit_stays_unavailable_through_a_second_focus_gap() {
+        let _guard = foreground_fixture();
+        test_switch_foreground_control(1001, 11, 21, 10, 1_000);
+        push_run(test_run("abc", LayoutTag::En));
+        test_switch_foreground_without_signature(1001, 1_001);
+        mark_capture_unavailable();
+        assert!(with_journal_cache_mut(|cache| cache.is_empty()));
+        test_switch_foreground_without_signature(0, 1_002);
+        test_switch_foreground_control(1001, 11, 21, 10, 1_003);
+        with_journal_mut(|journal| {
+            journal.push_text_internal("suffix", LayoutTag::En, RunOrigin::Physical);
+            assert!(journal.take_last_layout_run_with_suffix().is_none());
+            assert!(journal.take_last_sequence_with_suffix().is_none());
+        });
+    }
+
+    #[test]
+    fn returning_from_a_focus_gap_respects_the_exact_ttl_boundary() {
+        let _guard = foreground_fixture();
+        for (elapsed, restored) in [
+            (FOREGROUND_CACHE_TTL_MS, true),
+            (FOREGROUND_CACHE_TTL_MS + 1, false),
+        ] {
+            invalidate();
+            test_switch_foreground_control(1001, 11, 21, 10, 1_000);
+            push_run(test_run("abc", LayoutTag::En));
+            test_switch_foreground_without_signature(1001, 1_001);
+            test_switch_foreground_control(1001, 11, 21, 10, 1_001 + elapsed);
+            assert_eq!(runs_snapshot().len(), usize::from(restored));
+        }
+    }
+
+    #[test]
+    fn foreground_switch_without_signature_keeps_current_session_but_does_not_restore() {
+        let _guard = foreground_fixture();
 
         test_switch_foreground_without_signature(1001, 1_000);
         push_run(test_run("unsupported", LayoutTag::En));
@@ -2267,9 +2478,7 @@ mod tests {
 
     #[test]
     fn command_style_last_word_replacement_survives_same_control_caret_signature_change() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
 
         test_switch_foreground_at(1001, 10, 1_000);
         push_runs([
@@ -2299,9 +2508,7 @@ mod tests {
 
     #[test]
     fn command_style_sequence_replacement_keeps_word_and_sequence_commands_available() {
-        let _guard = test_guard();
-        invalidate();
-        clear_foreground_cache_for_test();
+        let _guard = foreground_fixture();
 
         test_switch_foreground_at(1001, 10, 1_000);
         push_runs([

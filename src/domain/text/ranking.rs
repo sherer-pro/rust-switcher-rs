@@ -70,6 +70,19 @@ pub(crate) fn warm_languages(languages: &[String]) {
     }
 }
 
+// Only fixtures exercising known translations opt into additional languages.
+// The cache and ordinary test calls use the production EN/RU bundle policy.
+#[cfg(test)]
+pub(super) fn prepare_fixture_languages<'a>(tags: impl IntoIterator<Item = &'a str>) {
+    for spec in tags.into_iter().filter_map(language_for_tag) {
+        model_cache::prepare_fixture(spec);
+    }
+}
+
+pub(crate) fn fits_scoring_budget(text: &str) -> bool {
+    text.chars().nth(MAX_SCORING_CHARS).is_none()
+}
+
 /// Returns the index of a convincing candidate, or `None` when the available
 /// evidence is insufficient. Scores are never interpreted as probabilities.
 ///
@@ -80,6 +93,15 @@ pub(crate) fn rank_candidates(
     source: &str,
     candidates: &[Candidate],
     mode: RankingMode,
+) -> Option<usize> {
+    rank_with_models(source, candidates, mode, model_cache::model)
+}
+
+fn rank_with_models(
+    source: &str,
+    candidates: &[Candidate],
+    mode: RankingMode,
+    mut lookup: impl FnMut(&'static ModelSpec) -> Option<Arc<ProbabilityModel>>,
 ) -> Option<usize> {
     let min_letters = match mode {
         RankingMode::Manual => 3,
@@ -92,6 +114,15 @@ pub(crate) fn rank_candidates(
     let original_index = candidates
         .iter()
         .position(|candidate| candidate.text == source);
+    // Smart and automatic decisions include the unchanged candidate. A bounded
+    // prefix must never authorize changing an unexamined suffix.
+    if original_index.is_some()
+        && candidates
+            .iter()
+            .any(|candidate| !fits_scoring_budget(&candidate.text))
+    {
+        return None;
+    }
     if mode == RankingMode::Automatic && (original_index.is_none() || looks_like_identifier(source))
     {
         return None;
@@ -101,7 +132,7 @@ pub(crate) fn rank_candidates(
         .iter()
         .map(|candidate| {
             let language = language_for_tag(candidate.language.as_deref()?)?;
-            Some((language, model_cache::model(language)?))
+            Some((language, lookup(language)?))
         })
         .collect();
 
@@ -351,7 +382,31 @@ mod tests {
     }
 
     #[test]
+    fn scoring_never_authorizes_an_unexamined_suffix() {
+        for size in [511, 512, 513, 4096] {
+            let source = format!("ghbdtn{}", " ".repeat(size - 6));
+            let converted = format!("привет{}", " ".repeat(size - 6));
+            let candidates = [candidate(&source, "en-US"), candidate(&converted, "ru-RU")];
+            assert_eq!(
+                rank_candidates(&source, &candidates, RankingMode::Manual),
+                (size <= 512).then_some(1),
+                "size {size}"
+            );
+        }
+        for (original, changed) in [("hello world", "руддщ цщкдв"), ("rfr ltkf", "как дела")]
+        {
+            let source = format!("ghbdtn{}{original}", " ".repeat(506));
+            let converted = format!("привет{}{changed}", " ".repeat(506));
+            let candidates = [candidate(&source, "en-US"), candidate(&converted, "ru-RU")];
+            for mode in [RankingMode::Manual, RankingMode::Automatic] {
+                assert_eq!(rank_candidates(&source, &candidates, mode), None);
+            }
+        }
+    }
+
+    #[test]
     fn explicit_ranking_prefers_a_russian_phrase_over_wrong_layout_text() {
+        prepare_fixture_languages(["de-DE"]);
         let candidates = [
             candidate("ghbdtn rfr ltkf", "en-US"),
             candidate("привет как дела", "ru-RU"),
@@ -365,6 +420,7 @@ mod tests {
 
     #[test]
     fn explicit_ranking_recovers_an_english_phrase() {
+        prepare_fixture_languages(["uk-UA"]);
         let candidates = [
             candidate("руддщ цщкдв", "ru-RU"),
             candidate("hello world", "en-US"),
@@ -378,6 +434,7 @@ mod tests {
 
     #[test]
     fn ranking_uses_german_sequences_for_qwertz_candidates() {
+        prepare_fixture_languages(["de-DE"]);
         let candidates = [
             candidate("die katye spielt draussen", "en-US"),
             candidate("die katze spielt draussen", "de-DE"),
@@ -395,6 +452,7 @@ mod tests {
 
     #[test]
     fn ukrainian_models_can_rank_a_phrase_containing_language_specific_letters() {
+        prepare_fixture_languages(["uk-UA"]);
         let candidates = [
             candidate("привіт як справи", "uk-UA"),
             candidate("ghbdsn zr cghfdb", "en-US"),
@@ -454,6 +512,7 @@ mod tests {
 
     #[test]
     fn automatic_ranking_distinguishes_real_russian_ukrainian_physical_candidates() {
+        prepare_fixture_languages(["uk-UA", "de-DE", "fr-FR", "pl-PL"]);
         // The hosted native planner tests independently verify these physical
         // outputs against the installed Windows layouts. In particular, US s
         // is Russian ы and Ukrainian і: ghbdsn does not produce Russian привит.

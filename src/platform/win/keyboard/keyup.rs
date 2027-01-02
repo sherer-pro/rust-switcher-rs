@@ -204,6 +204,104 @@ mod tests {
     }
 
     #[test]
+    fn mirrored_modifiers_hold_the_aggregate_bit_until_both_sides_are_up() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOD_WIN;
+
+        use crate::platform::win::keyboard::{
+            capture::push_chord_capture,
+            mods::chord_from_vk,
+            sequence::{SequenceMatch, try_match_any_sequence_slot},
+            vk::mod_vk_bit_for_vk,
+        };
+
+        let _guard = test_lock();
+        reset_mods_state();
+        for (left, modifier) in [
+            (0xa0, MOD_SHIFT),
+            (0xa2, MOD_CONTROL),
+            (0xa4, MOD_ALT),
+            (0x5b, MOD_WIN),
+        ] {
+            for (first, last) in [(left, left + 1), (left + 1, left)] {
+                update_mods_down_press(first);
+                update_mods_down_press(last);
+                update_mods_down_press(last);
+                update_mods_down_release(first);
+                let chord = chord_from_vk(u32::from(b'K'));
+                assert_eq!(mods_now(), modifier.0);
+                assert_eq!(chord.mods, modifier.0);
+                assert_eq!(Some(chord.mods_vks), mod_vk_bit_for_vk(last));
+                let captured = push_chord_capture(None, chord, 100, &mut 0);
+                update_mods_down_release(last);
+                assert_eq!(mods_now(), 0);
+
+                let mut state = AppState::default();
+                state.active_hotkey_sequences.pause = Some(captured);
+                update_mods_down_press(last);
+                let runtime = chord_from_vk(u32::from(b'K'));
+                assert_eq!(
+                    try_match_any_sequence_slot(&mut state, runtime, 200),
+                    SequenceMatch::Triggered(crate::app::HotkeySlot::Pause)
+                );
+                update_mods_down_release(last);
+            }
+        }
+    }
+
+    #[test]
+    fn mirrored_modifier_chord_finishes_once_on_final_release() {
+        let _guard = test_lock();
+        reset_mods_state();
+        let mut state = AppState::default();
+        state.active_hotkey_sequences.pause = Some(modifier_sequence(
+            MOD_SHIFT.0,
+            MODVK_LSHIFT | config::MODVK_RSHIFT,
+            2,
+        ));
+        let right = VK_LSHIFT + 1;
+        for vk in [VK_LSHIFT, right, right] {
+            update_mods_down_press(vk);
+            handle_keydown_in_state(HWND::default(), &mut state, vk, true, 100).expect("press");
+        }
+        for (vk, expected) in [
+            (VK_LSHIFT, HookDecision::Pass),
+            (right, HookDecision::Swallow),
+            (right, HookDecision::Pass),
+        ] {
+            update_mods_down_release(vk);
+            let decision =
+                handle_keyup_in_state(HWND::default(), &mut state, vk, true, 200).expect("release");
+            assert_eq!(decision, expected);
+        }
+        assert_eq!(state.hotkey_sequence_progress.pause.matched_chords, 1);
+        assert!(!state.runtime_chord_capture.pending_mods_valid);
+    }
+
+    #[test]
+    fn reset_discards_both_sides_and_altgr_preserves_ctrl_alt_without_synthetic_side() {
+        use crate::platform::win::keyboard::mods::chord_from_vk;
+        let _guard = test_lock();
+        reset_mods_state();
+        update_mods_down_press(VK_LSHIFT);
+        update_mods_down_press(VK_LSHIFT + 1);
+        reset_mods_state();
+        assert_eq!(mods_now(), 0);
+        assert_eq!(chord_from_vk(u32::from(b'K')).mods_vks, 0);
+        let left_ctrl = VK_RCTRL - 1;
+        let right_alt = VK_LALT + 1;
+        update_mods_down_press(left_ctrl);
+        update_mods_down_press(right_alt);
+        let altgr = chord_from_vk(u32::from(b'K'));
+        assert_eq!(altgr.mods, MOD_CONTROL.0 | MOD_ALT.0);
+        assert_eq!(altgr.mods_vks, config::MODVK_RALT);
+        update_mods_down_release(right_alt);
+        assert_eq!(mods_now(), MOD_CONTROL.0);
+        assert_eq!(chord_from_vk(u32::from(b'K')).mods_vks, config::MODVK_LCTRL);
+        update_mods_down_release(left_ctrl);
+        assert_eq!(mods_now(), 0);
+    }
+
+    #[test]
     fn modifier_only_last_sequence_advances_on_first_left_alt_release() {
         let _guard = test_lock();
         reset_mods_state();
@@ -282,7 +380,12 @@ mod tests {
         assert_eq!(second_up, HookDecision::Swallow);
         assert_eq!(third_up, HookDecision::Swallow);
         assert!(!state.hotkey_sequence_progress.last_word.waiting_second);
-        assert!(!state.hotkey_sequence_progress.smart_last_word.waiting_second);
+        assert!(
+            !state
+                .hotkey_sequence_progress
+                .smart_last_word
+                .waiting_second
+        );
 
         reset_mods_state();
     }
@@ -309,7 +412,12 @@ mod tests {
         assert_eq!(second_up, HookDecision::Swallow);
         assert_eq!(third_up, HookDecision::Swallow);
         assert!(!state.hotkey_sequence_progress.last_sequence.waiting_second);
-        assert!(!state.hotkey_sequence_progress.smart_last_sequence.waiting_second);
+        assert!(
+            !state
+                .hotkey_sequence_progress
+                .smart_last_sequence
+                .waiting_second
+        );
 
         reset_mods_state();
     }
@@ -336,16 +444,31 @@ mod tests {
         let (_, shift_2) = tap_modifier(&mut state, VK_LSHIFT, 250, 300);
         assert_eq!(shift_1, HookDecision::Swallow);
         assert_eq!(shift_2, HookDecision::Swallow);
-        assert!(state.hotkey_sequence_progress.smart_last_word.waiting_second);
+        assert!(
+            state
+                .hotkey_sequence_progress
+                .smart_last_word
+                .waiting_second
+        );
         assert!(!state.hotkey_sequence_progress.last_word.waiting_second);
 
         let (_, alt_1) = tap_modifier(&mut state, VK_LALT, 1_500, 1_550);
         let (_, alt_2) = tap_modifier(&mut state, VK_LALT, 1_650, 1_700);
         assert_eq!(alt_1, HookDecision::Swallow);
         assert_eq!(alt_2, HookDecision::Swallow);
-        assert!(state.hotkey_sequence_progress.smart_last_sequence.waiting_second);
+        assert!(
+            state
+                .hotkey_sequence_progress
+                .smart_last_sequence
+                .waiting_second
+        );
         assert!(!state.hotkey_sequence_progress.last_sequence.waiting_second);
-        assert!(!state.hotkey_sequence_progress.smart_last_word.waiting_second);
+        assert!(
+            !state
+                .hotkey_sequence_progress
+                .smart_last_word
+                .waiting_second
+        );
 
         let (_, ctrl_1) = tap_modifier(&mut state, VK_RCTRL, 3_000, 3_050);
         let (_, ctrl_2) = tap_modifier(&mut state, VK_RCTRL, 3_150, 3_200);

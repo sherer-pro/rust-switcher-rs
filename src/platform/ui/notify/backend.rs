@@ -43,16 +43,14 @@ fn hwnd_from_value(v: isize) -> HWND {
 }
 
 fn present_one(hwnd: HWND, n: &Notification) {
-    match n.kind {
-        NotifyKind::Info => {
-            let _ = crate::platform::win::tray::balloon_info(hwnd, &n.title, &n.text);
+    let result = match n.kind {
+        NotifyKind::Info | NotifyKind::Roar => {
+            crate::platform::win::tray::balloon_info(hwnd, &n.title, &n.text)
         }
-        NotifyKind::Error => {
-            let _ = crate::platform::win::tray::balloon_error(hwnd, &n.title, &n.text);
-        }
-        NotifyKind::Roar => {
-            let _ = crate::platform::win::tray::balloon_info(hwnd, &n.title, &n.text);
-        }
+        NotifyKind::Error => crate::platform::win::tray::balloon_error(hwnd, &n.title, &n.text),
+    };
+    if let Err(error) = result {
+        tracing::warn!(?error, "tray notification failed");
     }
 }
 

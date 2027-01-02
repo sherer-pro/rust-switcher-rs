@@ -48,9 +48,10 @@ and replace its executable. The application does not check for or install update
 
 ## Configuration
 
-The config file is stored at:
-
-* `%APPDATA%\RustSwitcher\config.json`
+Settings use TOML at `%APPDATA%\RustSwitcher\config.json`. Debug builds
+use `%APPDATA%\RustSwitcherDebug\config.json`. Apply saves the whole form.
+Cancel reloads the saved profile if it passes validation. A tray theme change
+updates the saved theme without saving other pending edits.
 
 Default hotkey sequences:
 
@@ -60,7 +61,11 @@ Default hotkey sequences:
 * Autoconvert toggle: double tap Right Ctrl
 * Switch layout: CapsLock
 
-To remove a binding, focus its hotkey field and press Backspace or Delete.
+To remove a binding, focus its hotkey field, press Backspace or Delete and
+choose Apply. The [profile format](docs/spec.md#configuration) records explicit
+removals separately where older profiles supplied defaults. Older binaries
+can re-enable those shortcuts. If a legacy Windows hotkey is busy, free it
+and press Apply to retry.
 
 ## Keyboard languages
 
@@ -88,14 +93,17 @@ models are read in the background from existing local files under
 Their expected size and SHA-256 are verified before use. Missing or invalid models
 are unavailable; no files are downloaded or written to the model cache.
 
-An explicit conversion has a deterministic fallback to the next usable Windows
-layout when language evidence is ambiguous or unavailable, including punctuation.
+With a known source layout, an explicit conversion can fall back to the next
+usable Windows layout when language evidence is ambiguous or unavailable.
+A selection with an unknown source may remain unchanged.
 Smart conversion and AutoConvert leave text unchanged when evidence is insufficient.
 Unavailable models do not block keyboard input; existing valid models remain usable.
 
 The recent-input journal holds up to 4,096 characters. A conversion that would
 include a prefix already dropped from the journal is rejected as a whole. Selecting
-text uses a separate path with a 512-character, single-line limit.
+text uses a separate path with a 512-character, single-line limit. Smart and
+automatic commands skip a conversion if a layout group or candidate exceeds
+the 512-character scoring limit. Manual journal commands can use longer groups.
 
 ## Privacy
 

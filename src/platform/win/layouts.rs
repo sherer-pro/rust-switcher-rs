@@ -16,9 +16,9 @@ use windows::Win32::{
         Input::{
             Ime::ImmGetIMEFileNameW,
             KeyboardAndMouse::{
-                GetKeyboardLayout, GetKeyboardLayoutList, HKL, MAPVK_VK_TO_VSC_EX,
-                MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, VK_CAPITAL, VK_CONTROL, VK_LCONTROL,
-                VK_LSHIFT, VK_MENU, VK_RMENU, VK_SHIFT, VK_SPACE, VkKeyScanExW,
+                GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+                VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LSHIFT, VK_MENU, VK_RMENU, VK_SHIFT,
+                VK_SPACE, VkKeyScanExW,
             },
         },
         WindowsAndMessaging::{
@@ -29,6 +29,7 @@ use windows::Win32::{
 };
 
 use crate::{
+    layout_list::{self, MAX_INSTALLED_LAYOUTS},
     layout_tables::{Composition, KeyboardTables, Translation as Decoded},
     utils::bounded_worker::BoundedWorker,
 };
@@ -71,21 +72,13 @@ impl LayoutId {
 /// are rejected by the converter. An active TSF processor is a separate concern
 /// from this physical-layout catalog.
 pub(crate) fn installed_layouts() -> Vec<LayoutId> {
-    let count = unsafe { GetKeyboardLayoutList(None) };
-    let Ok(count) = usize::try_from(count) else {
-        return Vec::new();
-    };
-    if count == 0 || count > 1024 {
-        return Vec::new();
-    }
-    let mut handles = vec![HKL::default(); count];
-    let copied = unsafe { GetKeyboardLayoutList(Some(&mut handles)) };
-    let Ok(copied) = usize::try_from(copied) else {
-        return Vec::new();
-    };
-    let mut layouts = Vec::with_capacity(copied.min(count));
-    for hkl in handles.into_iter().take(copied) {
-        if hkl.0.is_null() || is_legacy_ime(hkl) {
+    supported_layouts(&layout_list::read(MAX_INSTALLED_LAYOUTS), is_legacy_ime)
+}
+
+fn supported_layouts(handles: &[HKL], is_ime: impl Fn(HKL) -> bool) -> Vec<LayoutId> {
+    let mut layouts = Vec::with_capacity(handles.len());
+    for &hkl in handles {
+        if hkl.0.is_null() || is_ime(hkl) {
             continue;
         }
         let layout = LayoutId(hkl.0 as usize);
@@ -537,6 +530,17 @@ mod tests {
     use super::*;
 
     const UTF16_CAPACITY: usize = 16;
+
+    #[test]
+    fn planner_keeps_variants_and_skips_duplicate_null_and_ime_handles() {
+        let sample = layout_list::sample_handles();
+        let is_ime = |handle| handle == sample[2];
+        assert_eq!(
+            supported_layouts(&sample, is_ime),
+            [LayoutId(0x0409_0409), LayoutId(0xf001_0409)]
+        );
+        assert!(supported_layouts(&[], is_ime).is_empty());
+    }
 
     fn clear_dead_keys(layout: LayoutId) -> bool {
         let Some(space) = KeyStroke::from_vk(u32::from(VK_SPACE.0), 0, layout) else {

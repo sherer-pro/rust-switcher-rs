@@ -7,8 +7,9 @@ use std::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
 
 use super::env_lock::lock_env;
-use crate::config::{
-    self, Config, HotkeyChord, HotkeySequence, MODVK_LALT, MODVK_LSHIFT, MODVK_RCTRL,
+use crate::{
+    app::{HotkeySequenceValues, HotkeySlot},
+    config::{self, Config, HotkeyChord, HotkeySequence, MODVK_LALT, MODVK_LSHIFT, MODVK_RCTRL},
 };
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -78,6 +79,172 @@ fn config_save_and_load_roundtrip_via_appdata() {
     let loaded = config::load().unwrap();
 
     assert_eq!(loaded.hotkey_pause_sequence, cfg.hotkey_pause_sequence);
+}
+
+#[test]
+fn cleared_bindings_survive_reloads_with_both_feature_states() {
+    let _env = AppDataOverride::new("cleared-bindings");
+    let slots = [
+        HotkeySlot::LastWord,
+        HotkeySlot::LastSequence,
+        HotkeySlot::Pause,
+        HotkeySlot::Selection,
+        HotkeySlot::SwitchLayout,
+        HotkeySlot::SmartLastWord,
+        HotkeySlot::SmartLastSequence,
+        HotkeySlot::SmartSelection,
+    ];
+    for (smart, auto) in [(false, false), (true, false), (false, true), (true, true)] {
+        for clear in slots.map(Some).into_iter().chain([None]) {
+            let mut cfg = Config {
+                smarter_hotkeys_enabled: smart,
+                autoconvert_feature_enabled: auto,
+                ..Default::default()
+            };
+            for (slot, value) in slots.into_iter().zip([
+                &mut cfg.hotkey_convert_last_word_sequence,
+                &mut cfg.hotkey_convert_last_sequence_sequence,
+                &mut cfg.hotkey_pause_sequence,
+                &mut cfg.hotkey_convert_selection_sequence,
+                &mut cfg.hotkey_switch_layout_sequence,
+                &mut cfg.smart_hotkey_convert_last_word_sequence,
+                &mut cfg.smart_hotkey_convert_last_sequence_sequence,
+                &mut cfg.smart_hotkey_convert_selection_sequence,
+            ]) {
+                if clear.is_none_or(|selected| selected == slot) {
+                    *value = None;
+                }
+            }
+            let saved = HotkeySequenceValues::from_config_all(&cfg);
+            let active = HotkeySequenceValues::from_config(&cfg);
+            for _ in 0..2 {
+                config::save(&cfg).unwrap();
+                cfg = config::load().unwrap();
+                for slot in slots {
+                    assert_eq!(
+                        HotkeySequenceValues::from_config_all(&cfg).get(slot),
+                        saved.get(slot),
+                        "{slot:?}"
+                    );
+                    assert_eq!(
+                        HotkeySequenceValues::from_config(&cfg).get(slot),
+                        active.get(slot),
+                        "{slot:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn theme_patch_validates_existing_profile_before_writing() {
+    let _env = AppDataOverride::new("theme-invalid");
+    let path = config::config_path().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conflict = Config {
+        start_minimized: true,
+        delay_ms: 246,
+        hotkey_convert_last_word_sequence: Some(seq_ctrl_a()),
+        hotkey_pause_sequence: Some(HotkeySequence {
+            max_gap_ms: 500,
+            ..seq_ctrl_a()
+        }),
+        ..Default::default()
+    };
+    let legacy = toml::to_string_pretty(&conflict).unwrap();
+    for original in ["", "delay_ms = [", legacy.as_str()] {
+        fs::write(&path, original).unwrap();
+        assert!(config::load_validated().is_err());
+        assert!(config::save_theme(true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    let editable = config::load().unwrap();
+    assert_eq!(
+        editable.hotkey_pause_sequence,
+        conflict.hotkey_pause_sequence
+    );
+    let fallback = editable.without_hotkeys();
+    assert!(fallback.start_minimized);
+    assert_eq!(fallback.delay_ms, 246);
+    assert!(fallback.hotkey_pause_sequence.is_none());
+    assert!(fallback.hotkey_convert_last_word_sequence.is_none());
+    assert!(fallback.validate_hotkey_sequences().is_ok());
+    assert_eq!(fs::read(&path).unwrap(), legacy.as_bytes());
+}
+
+#[test]
+fn theme_patch_never_overwrites_a_writeable_but_unreadable_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _env = AppDataOverride::new("theme-denied");
+    let path = config::config_path().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "delay_ms = 246\n";
+    fs::write(&path, original).unwrap();
+    // FILE_SHARE_WRITE | FILE_SHARE_DELETE permits atomic replacement but denies reads.
+    let held = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(6)
+        .open(&path)
+        .unwrap();
+    assert!(config::save_theme(true).is_err());
+    drop(held);
+    assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+}
+
+#[test]
+fn theme_patch_keeps_unknown_fields_and_legacy_absence() {
+    let _env = AppDataOverride::new("theme-legacy");
+    let path = config::config_path().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "delay_ms = 246\n[custom]\nvalue = 7\n";
+    fs::write(&path, original).unwrap();
+    let legacy = config::load_validated().unwrap();
+    assert_eq!(
+        legacy.hotkey_convert_last_sequence_sequence,
+        Config::default().hotkey_convert_last_sequence_sequence
+    );
+    assert!(legacy.smart_hotkey_convert_last_word_sequence.is_some());
+    assert!(legacy.hotkey_convert_last_word_sequence.is_none());
+    assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+
+    config::save_theme(true).unwrap();
+    let mut expected: toml::Table = toml::from_str(original).unwrap();
+    expected.insert("theme_dark".into(), toml::Value::Boolean(true));
+    let actual: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn rebind_removes_disable_marker_and_rejects_ambiguous_profiles() {
+    let _env = AppDataOverride::new("theme-rebind");
+    let path = config::config_path().unwrap();
+    let mut cfg = Config {
+        hotkey_convert_last_sequence_sequence: None,
+        ..Default::default()
+    };
+    config::save(&cfg).unwrap();
+    config::save_theme(true).unwrap();
+    cfg = config::load_validated().unwrap();
+    assert!(cfg.hotkey_convert_last_sequence_sequence.is_none());
+    assert!(cfg.theme_dark);
+    cfg.hotkey_convert_last_sequence_sequence = Some(seq_ctrl_a());
+    config::save(&cfg).unwrap();
+    assert_eq!(
+        config::load_validated()
+            .unwrap()
+            .hotkey_convert_last_sequence_sequence,
+        Some(seq_ctrl_a())
+    );
+    let rebound = fs::read_to_string(&path).unwrap();
+    assert!(!rebound.contains("disabled_sequences"));
+    for key in ["unknown", "hotkey_convert_last_sequence_sequence"] {
+        let bad = format!("disabled_sequences = ['{key}']\n{rebound}");
+        fs::write(&path, &bad).unwrap();
+        assert!(config::save_theme(false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bad.as_bytes());
+    }
 }
 
 #[test]
@@ -204,4 +371,32 @@ fn default_smart_hotkeys_are_disabled_but_keep_triple_tap_defaults() {
     assert_eq!(selection.first.mods_vks, MODVK_LSHIFT);
     assert_eq!(selection.second, Some(selection.first));
     assert_eq!(selection.third, Some(selection.first));
+}
+
+#[test]
+fn specification_profiles_load_with_legacy_and_explicitly_disabled_defaults() {
+    let _env = AppDataOverride::new("spec-profiles");
+    let path = config::config_path().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let examples = include_str!("../../docs/spec.md")
+        .split("```toml")
+        .skip(1)
+        .map(|part| part.split_once("```").unwrap().0)
+        .collect::<Vec<_>>();
+    assert_eq!(examples.len(), 2);
+    for (index, example) in examples.iter().enumerate() {
+        fs::write(&path, example).unwrap();
+        let profile = config::load_validated().unwrap();
+        assert_eq!(
+            profile.hotkey_convert_last_sequence_sequence.is_some(),
+            index == 0
+        );
+        config::save(&profile).unwrap();
+        assert_eq!(
+            config::load_validated()
+                .unwrap()
+                .hotkey_convert_last_sequence_sequence,
+            profile.hotkey_convert_last_sequence_sequence
+        );
+    }
 }

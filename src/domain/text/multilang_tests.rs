@@ -56,6 +56,7 @@ fn catalog() -> Catalog {
         .copied()
         .filter_map(layouts::language_tag)
         .collect::<Vec<_>>();
+    ranking::prepare_fixture_languages(languages.iter().map(String::as_str));
     ranking::warm_languages(&languages);
 
     Catalog {
@@ -88,6 +89,55 @@ fn physical(text: &str, layout: LayoutId, kind: RunKind) -> InputRun {
         origin: RunOrigin::Physical,
         kind,
     }
+}
+
+#[test]
+fn smart_plan_does_not_preserve_a_removed_or_unreadable_group() {
+    let [en, ru, de] = [
+        LayoutId(0x04090409),
+        LayoutId(0x04190419),
+        LayoutId(0x04070407),
+    ];
+    let original = physical("ghbdtn", en, RunKind::Text);
+    let space = physical(" ", en, RunKind::Whitespace);
+    let tail = InputRun {
+        origin: RunOrigin::Programmatic,
+        ..physical("zwei", de, RunKind::Text)
+    };
+    let decide = |_: &str, source: LayoutId| {
+        Some(if source == en {
+            TextDecision::Replace(Translation {
+                text: "привет ".to_string(),
+                target: ru,
+            })
+        } else {
+            TextDecision::Preserve
+        })
+    };
+    for index in 0..=2 {
+        let mut runs = vec![original.clone(), space.clone()];
+        runs.insert(index, tail.clone());
+        assert!(plan_groups(&runs, &[en, ru], decide).is_none());
+    }
+    let runs = [original, space, tail.clone()];
+    assert!(
+        plan_groups(&runs, &[en, ru, de], |text, source| {
+            if source == de {
+                None
+            } else {
+                decide(text, source)
+            }
+        })
+        .is_none()
+    );
+    let valid = plan_groups(&runs, &[en, ru, de], decide).expect("valid tail");
+    assert_eq!(valid.target, de);
+    assert_eq!(valid.text, "привет zwei");
+    assert_eq!(valid.runs.last(), Some(&tail));
+    assert!(
+        plan_groups(&runs, &[en, de], decide).is_none(),
+        "absent output HKL"
+    );
 }
 
 #[test]
@@ -186,6 +236,61 @@ fn native_planner_pair_converts_the_first_character_and_round_trips_punctuation(
 }
 
 #[test]
+#[ignore = "requires installed standard US English and Russian layouts, no activation or input"]
+fn native_planner_only_manual_commands_convert_a_group_beyond_the_scoring_budget() {
+    let _guard = layouts::test_guard();
+    let installed = layouts::installed_layouts();
+    let standard = |code| {
+        installed
+            .iter()
+            .copied()
+            .find(|layout| layout.0 & 0xffff_ffff == code)
+    };
+    let en = standard(0x0409_0409).expect("US English layout must already be installed");
+    let ru = standard(0x0419_0419).expect("Russian layout must already be installed");
+    let pair = [en, ru];
+    assert_eq!(
+        layouts::convert_text("ghbdtn", en, ru).as_deref(),
+        Some("привет")
+    );
+    let mut runs = vec![
+        physical("ghbdtn", en, RunKind::Text),
+        physical(" ", en, RunKind::Whitespace),
+    ];
+    let short = plan_runs_with(&runs, Policy::Smart, &pair).expect("short positive control");
+    assert_eq!(short.text, "привет ");
+    assert_eq!(short.layouts_are_current(), installed == pair);
+    runs.push(InputRun {
+        origin: RunOrigin::Programmatic,
+        ..physical("zwei", LayoutId(0x0407_0407), RunKind::Text)
+    });
+    for policy in [Policy::Manual, Policy::Smart, Policy::Automatic] {
+        assert!(plan_runs_with(&runs, policy, &pair).is_none());
+    }
+    for length in [511, 512, 513, 4096] {
+        let runs = [
+            physical("ghbdtn", en, RunKind::Text),
+            physical(&" ".repeat(length - 6), en, RunKind::Whitespace),
+        ];
+        let manual = plan_runs_with(&runs, Policy::Manual, &pair).expect("manual cycle");
+        assert_eq!(manual.text, format!("привет{}", " ".repeat(length - 6)));
+        for policy in [Policy::Smart, Policy::Automatic] {
+            let plan = plan_runs_with(&runs, policy, &pair);
+            assert_eq!(plan.is_some(), length <= 512, "{policy:?}, {length}");
+        }
+    }
+    for tail in ["hello world", "rfr ltkf"] {
+        let runs = [
+            physical("ghbdtn", en, RunKind::Text),
+            physical(&" ".repeat(506), en, RunKind::Whitespace),
+            physical(tail, en, RunKind::Text),
+        ];
+        assert!(plan_runs_with(&runs, Policy::Smart, &pair).is_none());
+        assert!(plan_runs_with(&runs, Policy::Smart, &installed).is_none());
+    }
+}
+
+#[test]
 #[ignore = "requires the seven-layout fixture on a disposable hosted Windows desktop"]
 fn native_planner_mixed_source_runs_keep_each_physical_layout_on_repeated_conversion() {
     let _guard = layouts::test_guard();
@@ -274,6 +379,8 @@ fn native_planner_smart_keeps_the_layout_of_an_unchanged_tail_after_an_earlier_c
         physical(" ", catalog.english, RunKind::Whitespace),
         physical("zwei", catalog.german, RunKind::Text),
     ];
+    let pair = [catalog.english, catalog.russian];
+    assert!(plan_runs_with(&original, Policy::Smart, &pair).is_none());
     let plan = plan_runs_with(&original, Policy::Smart, &catalog.installed)
         .expect("the wrong-layout prefix should be corrected without changing the valid tail");
     assert_eq!(plan.text, "привет zwei");

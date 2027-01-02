@@ -135,3 +135,41 @@ observation is supporting evidence, not proof of permanent network absence.
 For each test record `Pass`, `Fail`, or `Not tested`. A source audit or automated unit test must not
 be recorded as manual Windows acceptance. Any failed password-field case blocks release use in
 that application until it is understood.
+
+## Architecture regression checks
+
+Use a disposable Windows desktop and a fresh test profile. Keep the results
+separate for debug synthetic input and physical input in the release build.
+Only run the hosted All and Pair fixtures in their designated environment.
+
+| Setup and action | Expected observation |
+| --- | --- |
+| Start visibly and hidden. Deny the test account access to its test Run setting. Repeat after restoring access. | The unavailable checkbox is disabled and the rest of the window works. The next launch can read the setting. |
+| In two Edit controls, change focus after the first or second Shift, while a command is queued and during the 100 ms delay. Repeat with a mouse click and a new token after an AutoConvert delimiter. | A gesture started in A cannot edit B. The newer token stays intact. A rapid Word then Sequence in A still works. |
+| Assign the same shortcut to Selection, Last Word and Switch Layout. Try a selection, no selection, a blocked probe and a password Edit. Repeat with two installed layouts. | A selection wins, an absent selection permits the word, a blocked probe stops fallback. Password input allows only a layout request. Record actual HKL separately from request success. |
+| Disable each default sequence and restart. Try a conflicting saved profile, then malformed TOML. Exercise Cancel and tray theme changes. | Disabled slots stay empty. Conflicting gestures do not run. Failed reads leave the file bytes intact. Apply can replace the profile after correction. |
+| Have a helper window hold one legacy system shortcut. Apply, test later slots, release the shortcut and Apply again. | The unavailable action is named. Independent slots work. One press after retry runs the recovered action once. |
+| Repaint during Apply and Cancel, open and close the tray menu, toggle AutoConvert, raise an error balloon and exit with a notification pending. | No recursive mutable access or failed close. The active icon stays green until pause. No orphan icon remains. |
+
+### Timing a controlled provider
+
+Run the following opt-in diagnostic with US keyboard tables on Windows.
+It creates its own hidden Edit controls and uses `ElementFromHandle`.
+No keyboard hook, real typing or access to the user's focused control is needed.
+
+```powershell
+cargo +nightly test --locked --bin rust-switcher measure_hidden_edit_security_stages -- --ignored --nocapture --test-threads=1
+```
+
+Compare 20 first visits and 80 repeat visits per case. Record median, p95,
+maximum, failures and skips for Win32 style inspection, COM setup, element
+lookup, password property, direct keyboard-table translation and total time.
+The four cases are ordinary Edit, password Edit, a 10 ms property delay and a
+missing property result. A positive native password style must bypass UIA and
+decoding. Keep the output in ignored local logs.
+
+To measure the full hook on a disposable desktop, use the same event count
+and field changes with the actual focused provider. Time hook entry to return,
+focus lookup and decoder queue separately. Record missed first keys, late
+delivery and whether subsequent keys reach the hook. Log counts and durations
+only. A hidden-control result cannot establish hook latency in an editor.

@@ -10,6 +10,8 @@ mod ranking;
 #[cfg(windows)]
 mod selection_probe;
 #[cfg(windows)]
+pub(crate) use selection_probe::FocusTarget;
+#[cfg(windows)]
 mod smart;
 
 #[cfg(windows)]

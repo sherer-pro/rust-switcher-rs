@@ -175,7 +175,7 @@ fn theme_patch_validates_existing_profile_before_writing() {
 }
 
 #[test]
-fn theme_patch_never_overwrites_a_writeable_but_unreadable_file() {
+fn theme_patch_never_overwrites_a_writable_but_unreadable_file() {
     use std::os::windows::fs::OpenOptionsExt;
     let _env = AppDataOverride::new("theme-denied");
     let path = config::config_path().unwrap();
